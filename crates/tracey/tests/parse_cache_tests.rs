@@ -120,3 +120,47 @@ fn a_batch_prints_what_each_query_prints_alone() {
     assert_eq!(batch["stale"], query_json(root, &["stale"]));
     assert_eq!(batch.as_object().expect("an object").len(), 3);
 }
+
+const OTHER_SETTINGS: &str = ".config/spec/tracer.styx";
+
+fn project_with_two_settings_files(root: &Path) {
+    project_with_one_rule(root, "One MUST hold.");
+    write(
+        root,
+        OTHER_SETTINGS,
+        "specs (\n  {\n    name test\n    include (other.md)\n    impls (\n      {\n        name rust\n        include (src/**/*.rs)\n      }\n    )\n  }\n)\n",
+    );
+    write(root, "other.md", "# Spec\n\nr[beta.one]\nBeta MUST hold.\n");
+}
+
+#[test]
+fn a_query_reads_the_settings_file_it_is_given() {
+    let project = tempfile::tempdir().expect("temporary project");
+    let root = project.path();
+    project_with_two_settings_files(root);
+
+    let default_first = query_json(root, &["rule", "alpha.one"]);
+    let other = query_json(root, &["-c", OTHER_SETTINGS, "rule", "beta.one"]);
+    let default_again = query_json(root, &["rule", "alpha.one"]);
+
+    assert_eq!(default_first["raw"], "One MUST hold.");
+    assert_eq!(other["raw"], "Beta MUST hold.");
+    assert_eq!(default_again, default_first);
+}
+
+#[test]
+fn another_settings_file_is_refused_without_no_daemon() {
+    let project = tempfile::tempdir().expect("temporary project");
+    let root = project.path();
+    project_with_two_settings_files(root);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tracey"))
+        .arg("query")
+        .arg(root)
+        .args(["-c", OTHER_SETTINGS, "status"])
+        .output()
+        .expect("tracey runs");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-daemon"));
+}
