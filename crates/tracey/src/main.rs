@@ -151,6 +151,10 @@ enum Command {
         #[facet(rename = "no-daemon", args::named, default)]
         no_daemon: bool,
 
+        /// Path to config file; another file than the default needs --no-daemon
+        #[facet(args::named, args::short = 'c', default = ".config/tracey/config.styx")]
+        config: PathBuf,
+
         /// Query command to run
         #[facet(args::subcommand)]
         query: QueryCommand,
@@ -500,11 +504,23 @@ async fn run(args: Args) -> Result<()> {
             root,
             json,
             no_daemon,
+            config,
             query,
         } => {
             let project_root = root.unwrap_or_else(|| find_project_root().unwrap_or_default());
             let query_client = if no_daemon {
-                bridge::query::QueryClient::in_process(project_root, bridge::query::Caller::Cli)
+                let config_path = project_root.join(&config);
+                bridge::query::QueryClient::in_process(
+                    project_root,
+                    config_path,
+                    bridge::query::Caller::Cli,
+                )
+            } else if config != std::path::Path::new(".config/tracey/config.styx") {
+                eprintln!(
+                    "tracey: query -c {} needs --no-daemon; a daemon reads .config/tracey/config.styx",
+                    config.display()
+                );
+                std::process::exit(2);
             } else {
                 bridge::query::QueryClient::new(project_root, bridge::query::Caller::Cli)
             };

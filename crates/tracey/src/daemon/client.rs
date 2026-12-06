@@ -23,8 +23,8 @@ pub struct DaemonClient {
     in_process: Option<std::sync::Arc<InProcess>>,
 }
 
-#[derive(Default)]
 struct InProcess {
+    config_path: PathBuf,
     service: tokio::sync::OnceCell<super::TraceyService>,
     client: tokio::sync::OnceCell<TraceyDaemonClient>,
 }
@@ -37,10 +37,14 @@ pub fn new_client(project_root: PathBuf) -> DaemonClient {
     }
 }
 
-pub fn new_in_process_client(project_root: PathBuf) -> DaemonClient {
+pub fn new_in_process_client(project_root: PathBuf, config_path: PathBuf) -> DaemonClient {
     DaemonClient {
         project_root,
-        in_process: Some(Default::default()),
+        in_process: Some(std::sync::Arc::new(InProcess {
+            config_path,
+            service: Default::default(),
+            client: Default::default(),
+        })),
     }
 }
 
@@ -49,8 +53,7 @@ impl DaemonClient {
         in_process
             .service
             .get_or_try_init(|| async {
-                let config = self.project_root.join(".config/tracey/config.styx");
-                let engine = super::Engine::new(self.project_root.clone(), config)
+                let engine = super::Engine::new(self.project_root.clone(), in_process.config_path.clone())
                     .await
                     .map_err(|e| io::Error::other(format!("{e:?}")))?;
                 Ok(super::TraceyService::new(std::sync::Arc::new(engine)))

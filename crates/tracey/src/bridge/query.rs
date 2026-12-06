@@ -118,9 +118,9 @@ impl QueryClient {
         }
     }
 
-    pub fn in_process(project_root: PathBuf, caller: Caller) -> Self {
+    pub fn in_process(project_root: PathBuf, config_path: PathBuf, caller: Caller) -> Self {
         Self {
-            client: crate::daemon::client::new_in_process_client(project_root),
+            client: crate::daemon::client::new_in_process_client(project_root, config_path),
             caller,
         }
     }
