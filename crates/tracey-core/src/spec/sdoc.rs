@@ -22,7 +22,7 @@ use super::{
 /// source markers must agree on for matching.
 pub const SDOC_PREFIX: &str = "r";
 
-const INFORMATIVE_ELEMENTS: [&str; 2] = ["TEXT", "TERM"];
+const INFORMATIVE_ELEMENTS: [&str; 3] = ["TEXT", "TERM", "DECISION"];
 const FLOW_ELEMENT: &str = "FLOW";
 const STEP_ELEMENT: &str = "STEP";
 
@@ -249,14 +249,15 @@ fn walk_body<'a, 'r: 'a>(
                 DocumentChild::Node(node) => {
                     let status = node_status(node).or(inherited_status);
                     if !is_rule(node) {
-                        // `[TEXT]` prose and `[TERM]` definitions: shown in
-                        // the rendered spec, but not requirements.
                         if let Some(st) = &mut render {
                             if let Some(stmt) = node.field_text("STATEMENT") {
                                 st.html
                                     .push_str(&render_statement(stmt, markup_is_markdown).await);
                                 st.html.push('\n');
-                            } else if let Some(definition) = node.field_text("DEFINITION") {
+                            } else if let Some(definition) = node
+                                .field_text("DEFINITION")
+                                .or_else(|| node.field_text("DECIDED"))
+                            {
                                 st.html.push_str(&format!(
                                     "<p><strong>{}</strong>: {}</p>\n",
                                     html_escape::encode_text(
@@ -771,6 +772,9 @@ mod tests {
     const FLEET_DOC: &str = "[DOCUMENT]\nTITLE: Export\n\n\
 [TEXT]\nSTATEMENT: Intro.\n\n\
 [TERM]\nUID: glossary.exporter\nVERSION: 1\nTITLE: the exporter\nSTATUS: active\nDEFINITION: Writes exports.\n\n\
+[DECISION]\nUID: decision.one_currency\nTITLE: One currency\nDATE: 2026-12-07\nAGREED_BY: client\n\
+SITUATION: Exports mixed currencies.\nDECIDED: An export holds one currency.\nREJECTED: Mixed currencies.\n\
+REOPENS: A client needs mixed exports.\nSCOPE: project\n\n\
 [FUNCTIONAL]\nUID: export.file.csv\nVERSION: 1\nTITLE: CSV export\nSTATUS: active\nVERIFIED_BY: test\n\
 WHEN: an accountant exports a period\nSYSTEM: the exporter\nKEYWORD: MUST\nRESPONSE: write one CSV file\n\n\
 [FUNCTIONAL]\nUID: export.file.name\nVERSION: 2\nTITLE: Export file name\nSTATUS: active\nVERIFIED_BY: test\n\
@@ -809,7 +813,7 @@ RELATIONS:\n- TYPE: Parent\n  VALUE: export.file.csv\n  ROLE: Uses\n\n\
     }
 
     #[tokio::test]
-    async fn fleet_elements_are_rules_and_terms_and_text_are_not() {
+    async fn fleet_elements_are_rules_and_terms_decisions_and_text_are_not() {
         let doc = parse(FLEET_DOC).await.unwrap();
         let ids: Vec<&str> = doc.reqs.iter().map(|r| r.id.base.as_str()).collect();
         assert_eq!(
