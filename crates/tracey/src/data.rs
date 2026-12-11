@@ -366,7 +366,6 @@ fn devicon_class(path: &str) -> Option<&'static str> {
         // ts/js row leaves devicon=None because the icons differ per ext.
         "js" | "mjs" | "cjs" | "jsx" => Some("devicon-javascript-plain"),
         "ts" | "mts" | "cts" | "tsx" => Some("devicon-typescript-plain"),
-        "vue" => Some("devicon-vuejs-plain"),
         "svelte" => Some("devicon-svelte-plain"),
         // Lexer-only languages (no full registry row yet).
         "kt" | "kts" => Some("devicon-kotlin-plain"),

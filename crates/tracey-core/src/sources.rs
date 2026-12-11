@@ -602,6 +602,7 @@ mod tests {
         assert!(is_supported_extension(OsStr::new("nix")));
         assert!(is_supported_extension(OsStr::new("lean")));
         assert!(is_supported_extension(OsStr::new("svelte")));
+        assert!(is_supported_extension(OsStr::new("vue")));
 
         assert!(is_supported_extension(OsStr::new("yml")));
         assert!(is_supported_extension(OsStr::new("yaml")));

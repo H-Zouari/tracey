@@ -1140,6 +1140,23 @@ fn svelte_node_kind(kind: &str) -> Option<CodeUnitKind> {
     }
 }
 
+pub(crate) fn walk_vue<'t>(
+    path: &Path,
+    source: &str,
+    root: Node<'t>,
+    units: &mut CodeUnits,
+    comments: &mut Vec<Node<'t>>,
+) {
+    extract_units_recursive(path, source, root, units, comments, vue_node_kind);
+}
+
+fn vue_node_kind(kind: &str) -> Option<CodeUnitKind> {
+    match kind {
+        "script_element" => Some(CodeUnitKind::Module),
+        _ => None,
+    }
+}
+
 fn extract_units_recursive<'t, F>(
     path: &Path,
     source: &str,
@@ -3487,6 +3504,86 @@ function helper {
                     line_of(source, "function greet() {}"),
                 ]
             );
+        }
+
+        #[test]
+        fn vue_line_comment_in_script_is_found_at_its_line() {
+            let source = "<script>\n  const count = 0;\n  // r[impl vue.script]\n</script>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.script"]);
+            assert_eq!(refs[0].line, line_of(source, "r[impl vue.script]"));
+        }
+
+        #[test]
+        fn vue_block_comment_in_typescript_script_setup_is_found_once_at_its_line() {
+            let source = "<script setup lang=\"ts\">\nconst count: number = 0;\n/* r[impl vue.ts] */\n</script>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.ts"]);
+            assert_eq!(refs[0].line, line_of(source, "r[impl vue.ts]"));
+        }
+
+        #[test]
+        fn vue_reference_span_in_script_covers_the_annotation() {
+            let annotation = "r[impl vue.span]";
+            let source = format!("<script setup>\n// {annotation}\n</script>\n");
+            let refs = extract_refs(Path::new("c.vue"), &source);
+            assert_eq!(refs.len(), 1);
+            let span = refs[0].byte_offset..refs[0].byte_offset + refs[0].byte_length;
+            assert_eq!(&source[span], annotation);
+        }
+
+        #[test]
+        fn vue_template_and_script_comments_are_each_found_once() {
+            let source = "<template>\n  <!-- r[impl vue.template] -->\n  <p>hi</p>\n</template>\n\n<script setup>\n// r[impl vue.script]\n</script>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.template", "vue.script"]);
+            assert_eq!(refs[0].line, line_of(source, "r[impl vue.template]"));
+            assert_eq!(refs[1].line, line_of(source, "r[impl vue.script]"));
+        }
+
+        #[test]
+        fn vue_comment_in_interpolation_is_found_once_at_its_line() {
+            let source = "<template>\n  <p>{{ count /* r[impl vue.expr] */ }}</p>\n</template>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.expr"]);
+            assert_eq!(refs[0].line, line_of(source, "r[impl vue.expr]"));
+        }
+
+        #[test]
+        fn vue_comment_in_directive_value_is_found_once_at_its_line() {
+            let source = "<template>\n  <p v-if=\"shown /* r[impl vue.directive] */\">hi</p>\n</template>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.directive"]);
+            assert_eq!(refs[0].line, line_of(source, "r[impl vue.directive]"));
+        }
+
+        #[test]
+        fn vue_comment_in_style_is_not_scanned() {
+            let source = "<style scoped>\n  /* r[impl vue.style] */\n  p { color: red; }\n</style>\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), Vec::<String>::new());
+        }
+
+        #[test]
+        fn vue_ignore_block_opened_in_template_covers_the_script() {
+            let source = "<!-- @tracey:ignore-start -->\n<script setup>\n// r[impl vue.ignored]\n</script>\n<!-- @tracey:ignore-end -->\n<!-- r[impl vue.kept] -->\n";
+            let refs = extract_refs(Path::new("c.vue"), source);
+            assert_eq!(ref_ids(&refs), ["vue.kept"]);
+        }
+
+        #[test]
+        fn vue_function_in_typescript_script_setup_is_a_code_unit_with_its_annotation() {
+            let source = "<template>\n  <p>hi</p>\n</template>\n\n<script setup lang=\"ts\">\n// r[impl vue.greet]\nfunction greet(name: string): void {}\n</script>\n";
+            let units = extract(Path::new("c.vue"), source);
+            let greet = units
+                .units
+                .iter()
+                .find(|u| u.name.as_deref() == Some("greet"))
+                .expect("greet is a code unit");
+            assert_eq!(greet.kind, CodeUnitKind::Function);
+            assert_eq!(greet.start_line, line_of(source, "// r[impl vue.greet]"));
+            assert_eq!(greet.end_line, line_of(source, "function greet(name: string): void {}"));
+            assert_eq!(greet.req_refs, vec![rid("vue.greet")]);
         }
 
         #[test]

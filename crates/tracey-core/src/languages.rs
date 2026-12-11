@@ -149,6 +149,7 @@ define_languages! {
     ["nix"]                                 => arborium_nix::language,        code_units::walk_nix,        arborium = "nix";
     ["lean"]                                => arborium_lean::language,       code_units::walk_lean,       arborium = "lean";
     ["svelte"]                              => arborium_svelte::language,     code_units::walk_svelte,     arborium = "svelte",     injections = arborium_svelte::INJECTIONS_QUERY;
+    ["vue"]                                 => arborium_vue::language,        code_units::walk_vue,        arborium = "vue",        devicon = "devicon-vuejs-plain", injections = arborium_vue::INJECTIONS_QUERY;
     // YAML and JSON5 are config/data formats: they carry requirement refs in
     // comments (scanned via the grammar) but expose no structural code units,
     // so they share the no-op `extract_config`. JSON5 reuses the TS grammar for
