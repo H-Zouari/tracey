@@ -1913,6 +1913,9 @@ fn collect_source_diagnostic_issues(
                 "The YAML grammar could not read {}, so its comments were not read",
                 warning.file.display()
             ),
+            tracey_core::WarningKind::UnreadableRequirementId(text) => {
+                unreadable_requirement_id_message(text)
+            }
         };
 
         diagnostics.push(SourceDiagnosticIssue {
@@ -1929,6 +1932,10 @@ fn collect_source_diagnostic_issues(
     }
 
     diagnostics
+}
+
+fn unreadable_requirement_id_message(text: &str) -> String {
+    format!("Could not read the requirement ID '{text}'")
 }
 
 fn source_issue_to_lsp(issue: SourceDiagnosticIssue) -> LspDiagnostic {
@@ -2044,18 +2051,27 @@ fn compute_validation_by_impl(
                     continue;
                 };
                 for warning in &reqs.warnings {
-                    if !matches!(warning.kind, tracey_core::WarningKind::UnreadableYaml) {
-                        continue;
-                    }
                     let rel_path = path
                         .strip_prefix(abs_root)
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| compute_relative_path(abs_root, path));
-                    errors.push(ValidationError {
-                        code: ValidationErrorCode::UnreadableYaml,
-                        message: format!(
-                            "The YAML grammar could not read {rel_path}, so its comments were not read"
+                    let (code, message) = match &warning.kind {
+                        tracey_core::WarningKind::UnreadableYaml => (
+                            ValidationErrorCode::UnreadableYaml,
+                            format!(
+                                "The YAML grammar could not read {rel_path}, so its comments were not read"
+                            ),
                         ),
+                        tracey_core::WarningKind::UnreadableRequirementId(text) => (
+                            ValidationErrorCode::UnreadableRequirementId,
+                            unreadable_requirement_id_message(text),
+                        ),
+                        tracey_core::WarningKind::UnknownVerb(_)
+                        | tracey_core::WarningKind::MalformedReference => continue,
+                    };
+                    errors.push(ValidationError {
+                        code,
+                        message,
                         file: Some(rel_path),
                         line: Some(warning.line),
                         column: None,

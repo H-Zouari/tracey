@@ -265,6 +265,8 @@ pub enum ValidationErrorCode {
     IncludeUnparseableFile,
     /// The YAML grammar could not read a plain YAML file, so none of its comments were read
     UnreadableYaml,
+    /// A word of a bracket in the place of a requirement ID is no valid requirement ID
+    UnreadableRequirementId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,7 +278,7 @@ pub enum ValidationSeverity {
 impl ValidationErrorCode {
     pub fn severity(self) -> ValidationSeverity {
         match self {
-            Self::UnreadableYaml => ValidationSeverity::Warning,
+            Self::UnreadableYaml | Self::UnreadableRequirementId => ValidationSeverity::Warning,
             Self::CircularDependency
             | Self::InvalidNaming
             | Self::UnknownRequirement

@@ -136,6 +136,8 @@ A requirement reference MUST be written as `PREFIX[VERB REQ]` within a comment, 
 > If omitted, defaults to `impl`.
 >
 > After a VERB, a bracket MAY name several requirement IDs, each separated from the next by one space. Each ID is referenced with that VERB: `r[verify auth.login+2 auth.session]` verifies both `auth.login+2` and `auth.session`.
+>
+> A word in a bracket in the place of a requirement ID that starts with an ASCII letter but is no valid requirement ID, such as `user.profile!update` in `r[verify auth.login+2 user.profile!update]`, names no requirement, and `tracey query validate` lists a warning, not an error, that names the file, the line and the word. The other IDs of the same bracket are still referenced.
 
 > r[ref.syntax.req-id+3]
 > REQ is a requirement ID consisting of one or more segments separated by dots, optionally followed by a version suffix.

@@ -978,6 +978,87 @@ specs (
 }
 
 #[tokio::test]
+async fn test_validate_warns_of_an_unreadable_id_and_counts_the_readable_one_beside_it() {
+    let project = tempfile::tempdir().expect("Failed to create temp dir");
+    std::fs::create_dir_all(project.path().join("src")).expect("Failed to create src dir");
+    std::fs::copy(
+        fixtures_dir().join("spec.md"),
+        project.path().join("spec.md"),
+    )
+    .expect("Failed to copy spec.md");
+    std::fs::write(
+        project.path().join("config.styx"),
+        r#"
+specs (
+  {
+    name test
+    include (spec.md)
+    impls (
+      {
+        name rust
+        include (src/**/*.rs)
+      }
+    )
+  }
+)
+"#,
+    )
+    .expect("Failed to write config");
+    std::fs::write(
+        project.path().join("src").join("lib.rs"),
+        "fn f() {}\n// r[impl auth.login Bad!Id+1]\nfn g() {}\n",
+    )
+    .expect("Failed to write lib.rs");
+
+    let engine = Arc::new(
+        tracey::daemon::Engine::new(
+            project.path().to_path_buf(),
+            project.path().join("config.styx"),
+        )
+        .await
+        .expect("Failed to create engine"),
+    );
+    let service = tracey::daemon::TraceyService::new(engine);
+    let service = common::create_test_rpc_service(service).await;
+
+    let result = rpc(service
+        .client
+        .validate(ValidateRequest {
+            spec: Some("test".to_string()),
+            impl_name: Some("rust".to_string()),
+        })
+        .await);
+    let findings: Vec<(ValidationErrorCode, Option<&str>, Option<usize>, &str)> = result
+        .errors
+        .iter()
+        .map(|e| (e.code, e.file.as_deref(), e.line, e.message.as_str()))
+        .collect();
+    assert_eq!(
+        findings,
+        [(
+            ValidationErrorCode::UnreadableRequirementId,
+            Some("src/lib.rs"),
+            Some(2),
+            "Could not read the requirement ID 'Bad!Id+1'",
+        )]
+    );
+    assert_eq!((result.error_count, result.warning_count), (0, 1));
+
+    let covered = rpc(service
+        .client
+        .rule(parse_rule_id("auth.login").expect("valid rule id"))
+        .await)
+    .expect("auth.login is a rule");
+    let impl_refs: Vec<(&str, usize)> = covered
+        .coverage
+        .iter()
+        .flat_map(|coverage| &coverage.impl_refs)
+        .map(|reference| (reference.file.as_str(), reference.line))
+        .collect();
+    assert_eq!(impl_refs, [("src/lib.rs", 2)]);
+}
+
+#[tokio::test]
 async fn test_validate_ignores_short_form_prose_unknown_prefix() {
     let (temp, service) = create_isolated_test_service().await;
     let prose_file = temp.path().join("src/prose.rs");

@@ -134,6 +134,8 @@ pub enum WarningKind {
     MalformedReference,
     /// The YAML grammar could not read the file, so none of its comments were read
     UnreadableYaml,
+    /// A word of a bracket in the place of a requirement ID that is no valid requirement ID
+    UnreadableRequirementId(String),
 }
 
 /// Collection of requirement references extracted from source files
@@ -247,16 +249,54 @@ pub(crate) fn is_valid_req_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+'
 }
 
+#[derive(Debug)]
+pub(crate) enum BracketId {
+    Read(RuleId),
+    Unreadable(String),
+}
+
+impl BracketId {
+    /// `None` when `word` is no requirement id at all: it does not start with an ASCII letter.
+    pub(crate) fn of_word(word: &str) -> Option<Self> {
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let read = word.chars().all(is_valid_req_char) && is_valid_req_id(word);
+        Some(match parse_rule_id(word) {
+            Some(id) if read => Self::Read(id),
+            _ => Self::Unreadable(word.to_string()),
+        })
+    }
+}
+
+/// Reads the characters before the next whitespace or `]`; the index is that of the last one read.
+pub(crate) fn bracket_word<I>(chars: &mut Peekable<I>) -> (String, Option<usize>)
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut word = String::new();
+    let mut last_idx = None;
+    while let Some(&(idx, c)) = chars.peek() {
+        if c.is_whitespace() || c == ']' {
+            break;
+        }
+        word.push(c);
+        last_idx = Some(idx);
+        chars.next();
+    }
+    (word, last_idx)
+}
+
 /// The ids after the first one in `prefix[verb id id …]`.
 pub(crate) struct FurtherReqIds<I: Iterator> {
-    pub(crate) ids: Vec<RuleId>,
+    pub(crate) ids: Vec<BracketId>,
     /// The characters after the closing `]`.
     pub(crate) rest: Peekable<I>,
     pub(crate) close_idx: usize,
 }
 
 /// Reads ` id id …]` from `chars`, which stands on the space after the first id
-/// of a bracket with a verb. `None` when a word is no requirement id or no `]`
+/// of a bracket with a verb. `None` when a word is no requirement id at all or no `]`
 /// closes the bracket; `chars` is then left as it was.
 pub(crate) fn further_req_ids<I>(chars: &Peekable<I>) -> Option<FurtherReqIds<I>>
 where
@@ -276,21 +316,8 @@ where
             }
             _ => return None,
         }
-        let mut word = String::new();
-        while let Some(&(_, c)) = ahead.peek() {
-            if c == ' ' || c == ']' {
-                break;
-            }
-            if !is_valid_req_char(c) {
-                return None;
-            }
-            word.push(c);
-            ahead.next();
-        }
-        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !is_valid_req_id(&word) {
-            return None;
-        }
-        ids.push(parse_rule_id(&word)?);
+        let (word, _) = bracket_word(&mut ahead);
+        ids.push(BracketId::of_word(&word)?);
     }
 }
 
@@ -615,77 +642,39 @@ fn extract_references_from_text(
                     if let Some(verb) = RefVerb::parse(&first_word) {
                         chars.next(); // consume space
 
-                        // Now read the rule ID
-                        let mut req_id = String::new();
-
                         // First char of rule ID must be an ASCII letter.
                         // Case is preserved (StrictDoc-style UIDs like BR-001).
-                        if let Some(&(_, c)) = chars.peek() {
-                            if c.is_ascii_alphabetic() {
-                                req_id.push(c);
+                        let (word, last_idx) = bracket_word(&mut chars);
+                        let Some(first) = BracketId::of_word(&word) else {
+                            continue;
+                        };
+                        let mut final_idx = last_idx.unwrap_or(end_idx);
+                        let mut ids = vec![first];
+                        match chars.peek().copied() {
+                            Some((idx, ']')) => {
                                 chars.next();
-                            } else {
-                                continue; // invalid, skip
+                                final_idx = idx;
                             }
-                        }
-
-                        // Continue reading rule ID
-                        let mut final_idx = end_idx;
-                        let mut further_ids = Vec::new();
-                        while let Some(&(idx, c)) = chars.peek() {
-                            final_idx = idx;
-                            if c == ']' {
-                                chars.next();
-                                break;
-                            } else if is_valid_req_char(c) {
-                                req_id.push(c);
-                                chars.next();
-                            } else {
-                                if c == ' '
-                                    && is_valid_req_id(&req_id)
-                                    && let Some(further) = further_req_ids(&chars)
-                                {
+                            Some((idx, ' ')) => {
+                                final_idx = idx;
+                                if let Some(further) = further_req_ids(&chars) {
                                     chars = further.rest;
                                     final_idx = further.close_idx;
-                                    further_ids = further.ids;
+                                    ids.extend(further.ids);
                                 }
-                                break; // invalid char
                             }
+                            Some((idx, _)) => final_idx = idx,
+                            None => {}
                         }
 
-                        // Validate rule ID
-                        if is_valid_req_id(&req_id) {
-                            let location = RefLocation::from_relative_indices(
-                                base_line,
-                                text_offset,
-                                prefix_start,
-                                final_idx,
-                            );
-                            if let Some(rule_id) = parse_rule_id(&req_id) {
-                                for rule_id in std::iter::once(rule_id).chain(further_ids) {
-                                    reqs.references.push(ReqReference {
-                                        prefix: prefix.clone(),
-                                        verb,
-                                        req_id: rule_id,
-                                        file: path.to_path_buf(),
-                                        line: location.line().as_usize(),
-                                        span: location.span().into(),
-                                    });
-                                }
-                            }
-                        } else {
-                            let location = RefLocation::from_relative_indices(
-                                base_line,
-                                text_offset,
-                                prefix_start,
-                                final_idx,
-                            );
-                            reqs.warnings.push(ParseWarning {
-                                file: path.to_path_buf(),
-                                line: location.line().as_usize(),
-                                span: location.span().into(),
-                                kind: WarningKind::MalformedReference,
-                            });
+                        let location = RefLocation::from_relative_indices(
+                            base_line,
+                            text_offset,
+                            prefix_start,
+                            final_idx,
+                        );
+                        for id in ids {
+                            push_bracket_id(reqs, path, &prefix, verb, location, id);
                         }
                     } else {
                         // Not a known verb - just ignore it. We only match rule
@@ -697,37 +686,14 @@ fn extract_references_from_text(
                     // r[impl ref.verb.default]
                     chars.next(); // consume ]
 
-                    // Validate requirement ID syntax
-                    if is_valid_req_id(&first_word) {
+                    if let Some(id) = BracketId::of_word(&first_word) {
                         let location = RefLocation::from_relative_indices(
                             base_line,
                             text_offset,
                             prefix_start,
                             end_idx,
                         );
-                        if let Some(rule_id) = parse_rule_id(&first_word) {
-                            reqs.references.push(ReqReference {
-                                prefix: prefix.clone(),
-                                verb: RefVerb::Impl, // default to impl
-                                req_id: rule_id,
-                                file: path.to_path_buf(),
-                                line: location.line().as_usize(),
-                                span: location.span().into(),
-                            });
-                        }
-                    } else {
-                        let location = RefLocation::from_relative_indices(
-                            base_line,
-                            text_offset,
-                            prefix_start,
-                            end_idx,
-                        );
-                        reqs.warnings.push(ParseWarning {
-                            file: path.to_path_buf(),
-                            line: location.line().as_usize(),
-                            span: location.span().into(),
-                            kind: WarningKind::MalformedReference,
-                        });
+                        push_bracket_id(reqs, path, &prefix, RefVerb::Impl, location, id);
                     }
                 }
             }
@@ -742,6 +708,33 @@ fn extract_references_from_text(
     }
 
     extract_relation_annotations(path, text, text_offset, base_line, file_code_mask, reqs);
+}
+
+#[cfg(not(feature = "reverse"))]
+fn push_bracket_id(
+    reqs: &mut Reqs,
+    path: &Path,
+    prefix: &str,
+    verb: RefVerb,
+    location: RefLocation,
+    id: BracketId,
+) {
+    match id {
+        BracketId::Read(req_id) => reqs.references.push(ReqReference {
+            prefix: prefix.to_string(),
+            verb,
+            req_id,
+            file: path.to_path_buf(),
+            line: location.line().as_usize(),
+            span: location.span().into(),
+        }),
+        BracketId::Unreadable(text) => reqs.warnings.push(ParseWarning {
+            file: path.to_path_buf(),
+            line: location.line().as_usize(),
+            span: location.span().into(),
+            kind: WarningKind::UnreadableRequirementId(text),
+        }),
+    }
 }
 
 /// Scan `text` for StrictDoc-style `@relation(...)` annotations and emit a
@@ -990,7 +983,7 @@ mod tests {
         assert!(
             reqs.warnings
                 .iter()
-                .all(|warning| matches!(warning.kind, WarningKind::MalformedReference))
+                .all(|warning| matches!(&warning.kind, WarningKind::UnreadableRequirementId(text) if text == "link."))
         );
     }
 
@@ -1440,6 +1433,36 @@ pub fn reconnect() {}
         let expected = [(RefVerb::Impl, "a.one", 2)];
         assert_eq!(named(&reqs), expected);
         assert_eq!(reqs.warnings.len(), 0);
+    }
+
+    fn unreadable_ids(reqs: &Reqs) -> Vec<(usize, &str)> {
+        reqs.warnings
+            .iter()
+            .map(|warning| match &warning.kind {
+                WarningKind::UnreadableRequirementId(text) => (warning.line, text.as_str()),
+                other => panic!("unexpected warning {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_bracket_with_an_unreadable_id_names_nothing_and_warns_of_the_id() {
+        let content = "// r[impl Bad!Id+1]\n// r[impl a.b+x]\nfn f() {}\n";
+        let reqs = Reqs::extract_from_content(Path::new("test.rs"), content);
+        assert_eq!(named(&reqs), []);
+        assert_eq!(unreadable_ids(&reqs), [(1, "Bad!Id+1"), (2, "a.b+x")]);
+    }
+
+    #[test]
+    fn test_bracket_with_an_unreadable_id_beside_a_readable_one_names_the_readable_one() {
+        for content in [
+            "// r[verify a.one+2 Bad!Id+1]\nfn f() {}\n",
+            "// r[verify Bad!Id+1 a.one+2]\nfn f() {}\n",
+        ] {
+            let reqs = Reqs::extract_from_content(Path::new("test.rs"), content);
+            assert_eq!(named(&reqs), [(RefVerb::Verify, "a.one", 2)], "{content}");
+            assert_eq!(unreadable_ids(&reqs), [(1, "Bad!Id+1")], "{content}");
+        }
     }
 
     #[test]

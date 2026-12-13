@@ -17,7 +17,7 @@
 use crate::helm::HelmTemplate;
 use crate::injections::parse_injections;
 use crate::languages::Lang;
-use crate::lexer::{WarningKind, further_req_ids, is_valid_req_char, is_valid_req_id};
+use crate::lexer::{BracketId, WarningKind, bracket_word, further_req_ids, is_valid_req_char};
 use crate::positions::{ByteOffset, Comment, LineNumber, RefLocation};
 use crate::sources::ProjectPath;
 use crate::{RuleId, parse_rule_id};
@@ -1568,6 +1568,13 @@ impl RefLocation {
             kind: WarningKind::MalformedReference,
         }
     }
+
+    fn into_unreadable_id_warning(self, text: String) -> FullReqRefWarning {
+        FullReqRefWarning {
+            kind: WarningKind::UnreadableRequirementId(text),
+            ..self.into_warning()
+        }
+    }
 }
 
 /// Warning emitted while parsing references from comments.
@@ -1834,33 +1841,19 @@ fn extract_full_refs_from_text(
             chars.next(); // consume '['
 
             // Parse: [verb req.id] or [req.id]
-            match try_parse_full_ref(&mut chars) {
-                Some(ParsedFullRef::Parsed {
-                    verb,
-                    req_id,
-                    further_ids,
-                    end_idx,
-                }) => {
-                    let location = RefLocation::from_relative_indices(
-                        line,
-                        base_offset,
-                        prefix_start,
-                        end_idx,
-                    );
-                    for req_id in std::iter::once(req_id).chain(further_ids) {
-                        refs.push(location.into_full_ref(prefix.clone(), verb.clone(), req_id));
+            if let Some(ParsedFullRef { verb, ids, end_idx }) = try_parse_full_ref(&mut chars) {
+                let location =
+                    RefLocation::from_relative_indices(line, base_offset, prefix_start, end_idx);
+                for id in ids {
+                    match id {
+                        BracketId::Read(req_id) => {
+                            refs.push(location.into_full_ref(prefix.clone(), verb.clone(), req_id))
+                        }
+                        BracketId::Unreadable(text) => {
+                            warnings.push(location.into_unreadable_id_warning(text))
+                        }
                     }
                 }
-                Some(ParsedFullRef::Malformed { end_idx }) => {
-                    let location = RefLocation::from_relative_indices(
-                        line,
-                        base_offset,
-                        prefix_start,
-                        end_idx,
-                    );
-                    warnings.push(location.into_warning());
-                }
-                None => {}
             }
             prev_ch = Some(']');
         } else {
@@ -1929,16 +1922,10 @@ fn extract_full_relation_annotations_from_text(
     }
 }
 
-enum ParsedFullRef {
-    Parsed {
-        verb: String,
-        req_id: RuleId,
-        further_ids: Vec<RuleId>,
-        end_idx: usize,
-    },
-    Malformed {
-        end_idx: usize,
-    },
+struct ParsedFullRef {
+    verb: String,
+    ids: Vec<BracketId>,
+    end_idx: usize,
 }
 
 // r[impl ref.syntax.req-id]
@@ -1978,65 +1965,46 @@ fn try_parse_full_ref(
                 let verb = first_word;
                 chars.next(); // consume space
 
-                // Read the requirement ID
-                let mut req_id = String::new();
                 // First char of rule ID must be an ASCII letter (case preserved).
-                if let Some(&(_, c)) = chars.peek() {
-                    if c.is_ascii_alphabetic() {
-                        req_id.push(c);
+                let (word, last_idx) = bracket_word(chars);
+                let first = BracketId::of_word(&word)?;
+                end_idx = last_idx.unwrap_or(end_idx);
+                return match chars.peek().copied() {
+                    Some((close_idx, ']')) => {
                         chars.next();
-                    } else {
-                        return None;
+                        Some(ParsedFullRef {
+                            verb,
+                            ids: vec![first],
+                            end_idx: close_idx,
+                        })
                     }
-                }
-
-                while let Some(&(idx, c)) = chars.peek() {
-                    end_idx = idx;
-                    if c == ']' {
-                        chars.next();
-                        break;
-                    } else if is_valid_req_char(c) {
-                        req_id.push(c);
-                        chars.next();
-                    } else if c == ' ' && is_valid_req_id(&req_id) {
+                    Some((_, ' ')) => {
                         let further = further_req_ids(chars)?;
                         *chars = further.rest;
-                        return parse_rule_id(&req_id).map(|parsed| ParsedFullRef::Parsed {
+                        Some(ParsedFullRef {
                             verb,
-                            req_id: parsed,
-                            further_ids: further.ids,
+                            ids: std::iter::once(first).chain(further.ids).collect(),
                             end_idx: further.close_idx,
-                        });
-                    } else {
-                        return None;
+                        })
                     }
-                }
-
-                if is_valid_req_id(&req_id) {
-                    return parse_rule_id(&req_id).map(|parsed| ParsedFullRef::Parsed {
+                    None => Some(ParsedFullRef {
                         verb,
-                        req_id: parsed,
-                        further_ids: Vec::new(),
+                        ids: vec![first],
                         end_idx,
-                    });
-                }
-                return Some(ParsedFullRef::Malformed { end_idx });
+                    }),
+                    Some(_) => None,
+                };
             }
             None
         }
         Some(']') => {
             chars.next(); // consume ]
             // [req.id] format - defaults to impl
-            if is_valid_req_id(&first_word) {
-                parse_rule_id(&first_word).map(|parsed| ParsedFullRef::Parsed {
-                    verb: "impl".to_string(),
-                    req_id: parsed,
-                    further_ids: Vec::new(),
-                    end_idx,
-                })
-            } else {
-                Some(ParsedFullRef::Malformed { end_idx })
-            }
+            BracketId::of_word(&first_word).map(|id| ParsedFullRef {
+                verb: "impl".to_string(),
+                ids: vec![id],
+                end_idx,
+            })
         }
         _ => None,
     }
@@ -2045,16 +2013,17 @@ fn try_parse_full_ref(
 fn try_parse_req_refs(
     chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)> + Clone>,
 ) -> Vec<RuleId> {
-    let Some(ParsedFullRef::Parsed {
-        verb: _,
-        req_id,
-        further_ids,
-        end_idx: _,
-    }) = try_parse_full_ref(chars)
-    else {
+    let Some(parsed) = try_parse_full_ref(chars) else {
         return Vec::new();
     };
-    std::iter::once(req_id).chain(further_ids).collect()
+    parsed
+        .ids
+        .into_iter()
+        .filter_map(|id| match id {
+            BracketId::Read(req_id) => Some(req_id),
+            BracketId::Unreadable(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
