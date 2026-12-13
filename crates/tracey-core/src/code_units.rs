@@ -16,10 +16,11 @@
 
 use crate::injections::parse_injections;
 use crate::languages::Lang;
-use crate::lexer::is_valid_req_char;
-use crate::positions::{ByteOffset, LineNumber, RefLocation};
+use crate::lexer::{further_req_ids, is_valid_req_char, is_valid_req_id};
+use crate::positions::{ByteOffset, LineNumber, LineStarts, RefLocation};
 use crate::{RuleId, parse_rule_id};
 use arborium::tree_sitter::{Language, Node, Parser};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// A semantic unit of code (function, struct, impl, etc.)
@@ -208,20 +209,68 @@ pub fn extract(path: &Path, source: &str) -> CodeUnits {
 
 pub fn extract_file(path: &Path, source: &str) -> (CodeUnits, ExtractedRefs) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let Some(lang) = crate::languages::for_ext(ext) else {
-        return (CodeUnits::new(), ExtractedRefs::default());
+    let (units, comments) = match crate::languages::for_ext(ext) {
+        Some(lang) => {
+            let language: Language = (lang.grammar)().into();
+            let Some(tree) = parse(&language, source) else {
+                return (CodeUnits::new(), ExtractedRefs::default());
+            };
+            let injections = lang
+                .injections
+                .map(|query| parse_injections(query, &language, tree.root_node(), source))
+                .unwrap_or_default();
+            let (units, comments) =
+                units_and_comments_of_tree(path, source, lang, tree.root_node(), &injections);
+            (units, comments_of_tree(ext, source, tree.root_node(), &comments))
+        }
+        None => (CodeUnits::new(), Vec::new()),
     };
-    let language: Language = (lang.grammar)().into();
-    let Some(tree) = parse(&language, source) else {
-        return (CodeUnits::new(), ExtractedRefs::default());
-    };
-    let injections = lang
-        .injections
-        .map(|query| parse_injections(query, &language, tree.root_node(), source))
-        .unwrap_or_default();
-    let (units, comments) =
-        units_and_comments_of_tree(path, source, lang, tree.root_node(), &injections);
-    (units, refs_of_comments(source, comments))
+    (units, refs_of_comments(source, comments_in_file(ext, source, comments)))
+}
+
+struct Comment {
+    bytes: Range<usize>,
+    line: LineNumber,
+}
+
+impl Comment {
+    fn of_node(node: &Node) -> Self {
+        Self {
+            bytes: node.byte_range(),
+            line: LineNumber::from_zero_based(node.start_position().row),
+        }
+    }
+}
+
+fn comments_of_tree(ext: &str, source: &str, root: Node, nodes: &[Node]) -> Vec<Comment> {
+    if root.has_error() && crate::languages::reads_helm_comments(ext) {
+        // The YAML grammar finds no comment at all in a Helm template, whose `{{ }}` actions are no valid YAML.
+        let lines = LineStarts::from_content(source);
+        return crate::lexer::yaml_hash_comments(source)
+            .into_iter()
+            .map(|bytes| Comment {
+                line: lines.line_number_for_offset(ByteOffset::from_usize(bytes.start)),
+                bytes,
+            })
+            .collect();
+    }
+    nodes.iter().map(Comment::of_node).collect()
+}
+
+fn comments_in_file(ext: &str, source: &str, grammar_comments: Vec<Comment>) -> Vec<Comment> {
+    if !crate::languages::reads_helm_comments(ext) {
+        return grammar_comments;
+    }
+    let mut ranges = crate::helm::helm_comments(source);
+    ranges.extend(grammar_comments.into_iter().map(|comment| comment.bytes));
+    let lines = LineStarts::from_content(source);
+    crate::helm::in_file_order(ranges)
+        .into_iter()
+        .map(|bytes| Comment {
+            line: lines.line_number_for_offset(ByteOffset::from_usize(bytes.start)),
+            bytes,
+        })
+        .collect()
 }
 
 /// No-op code-unit extractor for config/data languages (YAML, JSON5).
@@ -1443,9 +1492,7 @@ fn find_req_refs(text: &str) -> Vec<RuleId> {
         }
         if ch == '[' {
             // Try to parse a requirement reference
-            if let Some(req_id) = try_parse_req_ref(&mut chars) {
-                refs.push(req_id);
-            }
+            refs.extend(try_parse_req_refs(&mut chars));
         }
     }
 
@@ -1521,28 +1568,31 @@ pub fn extract_refs(path: &Path, source: &str) -> Vec<FullReqRef> {
 pub fn extract_refs_with_warnings(path: &Path, source: &str) -> ExtractedRefs {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-    let Some(lang) = crate::languages::for_ext(ext) else {
-        return ExtractedRefs::default();
+    let grammar_comments = match crate::languages::for_ext(ext) {
+        Some(lang) => {
+            let language: Language = (lang.grammar)().into();
+            let Some(tree) = parse(&language, source) else {
+                return ExtractedRefs::default();
+            };
+            let injections = lang
+                .injections
+                .map(|query| parse_injections(query, &language, tree.root_node(), source))
+                .unwrap_or_default();
+            let mut comments = Vec::new();
+            collect_comment_nodes(tree.root_node(), &mut comments);
+            for injection in &injections {
+                collect_comment_nodes(injection.tree.root_node(), &mut comments);
+            }
+            comments_of_tree(ext, source, tree.root_node(), &comments)
+        }
+        None => Vec::new(),
     };
-    let language: Language = (lang.grammar)().into();
-    let Some(tree) = parse(&language, source) else {
-        return ExtractedRefs::default();
-    };
-    let injections = lang
-        .injections
-        .map(|query| parse_injections(query, &language, tree.root_node(), source))
-        .unwrap_or_default();
-    let mut comments = Vec::new();
-    collect_comment_nodes(tree.root_node(), &mut comments);
-    for injection in &injections {
-        collect_comment_nodes(injection.tree.root_node(), &mut comments);
-    }
-    refs_of_comments(source, comments)
+    refs_of_comments(source, comments_in_file(ext, source, grammar_comments))
 }
 
-fn refs_of_comments(source: &str, mut comments: Vec<Node>) -> ExtractedRefs {
+fn refs_of_comments(source: &str, mut comments: Vec<Comment>) -> ExtractedRefs {
     // Ignore directives apply in file order, and the host and each injected region are separate trees.
-    comments.sort_by_key(|node| node.start_byte());
+    comments.sort_by_key(|comment| comment.bytes.start);
 
     // Pre-compute file-level code mask for doc-comment groups so that fenced
     // code blocks spanning multiple `///` / `//!` lines are properly masked.
@@ -1551,10 +1601,10 @@ fn refs_of_comments(source: &str, mut comments: Vec<Node>) -> ExtractedRefs {
     let mut refs = Vec::new();
     let mut warnings = Vec::new();
     let mut ignore_state = IgnoreState::default();
-    for node in comments {
-        let text = &source[node.byte_range()];
-        let line = LineNumber::from_zero_based(node.start_position().row);
-        let base_offset = ByteOffset::from_usize(node.start_byte());
+    for comment in comments {
+        let text = &source[comment.bytes.clone()];
+        let line = comment.line;
+        let base_offset = ByteOffset::from_usize(comment.bytes.start);
 
         // Check ignore directives and determine if we should extract refs
         if check_ignore_directives(text, line, &mut ignore_state) {
@@ -1735,6 +1785,7 @@ fn extract_full_refs_from_text(
                 Some(ParsedFullRef::Parsed {
                     verb,
                     req_id,
+                    further_ids,
                     end_idx,
                 }) => {
                     let location = RefLocation::from_relative_indices(
@@ -1743,7 +1794,9 @@ fn extract_full_refs_from_text(
                         prefix_start,
                         end_idx,
                     );
-                    refs.push(location.into_full_ref(prefix, verb, req_id));
+                    for req_id in std::iter::once(req_id).chain(further_ids) {
+                        refs.push(location.into_full_ref(prefix.clone(), verb.clone(), req_id));
+                    }
                 }
                 Some(ParsedFullRef::Malformed { end_idx }) => {
                     let location = RefLocation::from_relative_indices(
@@ -1827,6 +1880,7 @@ enum ParsedFullRef {
     Parsed {
         verb: String,
         req_id: RuleId,
+        further_ids: Vec<RuleId>,
         end_idx: usize,
     },
     Malformed {
@@ -1836,7 +1890,7 @@ enum ParsedFullRef {
 
 // r[impl ref.syntax.req-id]
 fn try_parse_full_ref(
-    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)> + Clone>,
 ) -> Option<ParsedFullRef> {
     // First char must be an ASCII letter. Case is preserved (StrictDoc UIDs).
     let first_char = chars.peek().map(|(_, c)| *c)?;
@@ -1891,6 +1945,15 @@ fn try_parse_full_ref(
                     } else if is_valid_req_char(c) {
                         req_id.push(c);
                         chars.next();
+                    } else if c == ' ' && is_valid_req_id(&req_id) {
+                        let further = further_req_ids(chars)?;
+                        *chars = further.rest;
+                        return parse_rule_id(&req_id).map(|parsed| ParsedFullRef::Parsed {
+                            verb,
+                            req_id: parsed,
+                            further_ids: further.ids,
+                            end_idx: further.close_idx,
+                        });
                     } else {
                         return None;
                     }
@@ -1900,6 +1963,7 @@ fn try_parse_full_ref(
                     return parse_rule_id(&req_id).map(|parsed| ParsedFullRef::Parsed {
                         verb,
                         req_id: parsed,
+                        further_ids: Vec::new(),
                         end_idx,
                     });
                 }
@@ -1914,6 +1978,7 @@ fn try_parse_full_ref(
                 parse_rule_id(&first_word).map(|parsed| ParsedFullRef::Parsed {
                     verb: "impl".to_string(),
                     req_id: parsed,
+                    further_ids: Vec::new(),
                     end_idx,
                 })
             } else {
@@ -1924,25 +1989,19 @@ fn try_parse_full_ref(
     }
 }
 
-fn try_parse_req_ref(
-    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
-) -> Option<RuleId> {
+fn try_parse_req_refs(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)> + Clone>,
+) -> Vec<RuleId> {
     let Some(ParsedFullRef::Parsed {
         verb: _,
         req_id,
+        further_ids,
         end_idx: _,
     }) = try_parse_full_ref(chars)
     else {
-        return None;
+        return Vec::new();
     };
-    Some(req_id)
-}
-
-fn is_valid_req_id(req_id: &str) -> bool {
-    let Some(parsed) = parse_rule_id(req_id) else {
-        return false;
-    };
-    !parsed.base.ends_with('.')
+    std::iter::once(req_id).chain(further_ids).collect()
 }
 
 #[cfg(test)]

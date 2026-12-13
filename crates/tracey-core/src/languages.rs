@@ -90,11 +90,21 @@ macro_rules! define_languages {
             ;
         )*
         @lexer_only [$($lex:literal),* $(,)?]
+        @helm_beside_grammar [$($helm_also:literal),* $(,)?]
+        @helm_only [$($helm_only:literal),* $(,)?]
     ) => {
         /// File extensions that tracey knows how to scan for requirement references.
         pub const SUPPORTED_EXTENSIONS: &[&str] = &[
             $( $($ext,)+ )*
             $( $lex, )*
+            $( $helm_only, )*
+        ];
+
+        /// File extensions whose Helm template comments, `{{/* … */}}` and
+        /// `{{- /* … */ -}}`, are read for requirement references.
+        const HELM_TEMPLATE_EXTENSIONS: &[&str] = &[
+            $( $helm_also, )*
+            $( $helm_only, )*
         ];
 
         /// Per-row UI metadata (always compiled).
@@ -161,6 +171,12 @@ define_languages! {
     // grammar wired up yet). Kept for backwards compatibility — promote to a
     // full row above once a grammar + extractor exist.
     @lexer_only ["m", "mm", "kt", "kts", "scala", "groovy", "cs", "zig"]
+    @helm_beside_grammar ["yml", "yaml"]
+    @helm_only ["tpl"]
+}
+
+pub(crate) fn reads_helm_comments(ext: &str) -> bool {
+    HELM_TEMPLATE_EXTENSIONS.contains(&ext)
 }
 
 #[cfg(test)]

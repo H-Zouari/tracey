@@ -5,6 +5,7 @@
 //! - Computing coverage statistics
 
 mod coverage;
+mod helm;
 mod languages;
 mod lexer;
 mod markdown;

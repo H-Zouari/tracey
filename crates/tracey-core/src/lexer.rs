@@ -4,7 +4,6 @@
 //! It scans comments for patterns like `r[verb rule.id]`.
 
 use crate::RuleId;
-#[cfg(not(feature = "reverse"))]
 use crate::parse_rule_id;
 use crate::positions::ByteSpan;
 #[cfg(not(feature = "reverse"))]
@@ -12,6 +11,7 @@ use crate::positions::{ByteOffset, LineNumber, LineStarts, RefLocation};
 use crate::sources::{ExtractionResult, Sources};
 use eyre::Result;
 use facet::Facet;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
 /// Byte span in source code
@@ -240,6 +240,53 @@ pub(crate) fn is_valid_req_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+'
 }
 
+/// The ids after the first one in `prefix[verb id id …]`.
+pub(crate) struct FurtherReqIds<I: Iterator> {
+    pub(crate) ids: Vec<RuleId>,
+    /// The characters after the closing `]`.
+    pub(crate) rest: Peekable<I>,
+    pub(crate) close_idx: usize,
+}
+
+/// Reads ` id id …]` from `chars`, which stands on the space after the first id
+/// of a bracket with a verb. `None` when a word is no requirement id or no `]`
+/// closes the bracket; `chars` is then left as it was.
+pub(crate) fn further_req_ids<I>(chars: &Peekable<I>) -> Option<FurtherReqIds<I>>
+where
+    I: Iterator<Item = (usize, char)> + Clone,
+{
+    let mut ahead = chars.clone();
+    let mut ids = Vec::new();
+    loop {
+        match ahead.next() {
+            Some((_, ' ')) => {}
+            Some((close_idx, ']')) if !ids.is_empty() => {
+                return Some(FurtherReqIds {
+                    ids,
+                    rest: ahead,
+                    close_idx,
+                });
+            }
+            _ => return None,
+        }
+        let mut word = String::new();
+        while let Some(&(_, c)) = ahead.peek() {
+            if c == ' ' || c == ']' {
+                break;
+            }
+            if !is_valid_req_char(c) {
+                return None;
+            }
+            word.push(c);
+            ahead.next();
+        }
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !is_valid_req_id(&word) {
+            return None;
+        }
+        ids.push(parse_rule_id(&word)?);
+    }
+}
+
 /// State for tracking ignore directives across lines.
 ///
 /// r[impl ref.ignore.prefix]
@@ -300,7 +347,6 @@ fn check_ignore_directives(text: &str, line: LineNumber, state: &mut IgnoreState
 /// least one whitespace character, AND is not inside a single- or double-quoted
 /// scalar.  A bare `#` embedded in a plain scalar — e.g. `url: http://x/#frag`
 /// — is NOT a comment.
-#[cfg(not(feature = "reverse"))]
 fn find_yaml_comment_start(line: &str) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
@@ -323,6 +369,20 @@ fn find_yaml_comment_start(line: &str) -> Option<usize> {
     None
 }
 
+/// Byte ranges of the `#` comments of a YAML file, found line by line.
+pub(crate) fn yaml_hash_comments(content: &str) -> Vec<std::ops::Range<usize>> {
+    let mut comments = Vec::new();
+    let mut line_start = 0;
+    for line in content.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        if let Some(comment_pos) = find_yaml_comment_start(text) {
+            comments.push(line_start + comment_pos..line_start + text.len());
+        }
+        line_start += line.len();
+    }
+    comments
+}
+
 #[cfg(not(feature = "reverse"))]
 fn extract_from_content_text_based(path: &Path, content: &str, reqs: &mut Reqs) {
     // Track line starts for computing line numbers from byte offsets
@@ -334,56 +394,59 @@ fn extract_from_content_text_based(path: &Path, content: &str, reqs: &mut Reqs) 
 
     let mut ignore_state = IgnoreState::default();
 
-    let is_yaml = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e, "yml" | "yaml"));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_yaml = matches!(ext, "yml" | "yaml");
+
+    if crate::languages::reads_helm_comments(ext) {
+        let mut comments = crate::helm::helm_comments(content);
+        if is_yaml {
+            // YAML uses # as its only comment syntax; skip // and /* */ scanning
+            // entirely to avoid false positives (e.g. URLs containing //).
+            comments.extend(yaml_hash_comments(content));
+        }
+        for comment in crate::helm::in_file_order(comments) {
+            let comment_start = ByteOffset::from_usize(comment.start);
+            let line_num = line_starts.line_number_for_offset(comment_start);
+            let text = &content[comment];
+            if check_ignore_directives(text, line_num, &mut ignore_state) {
+                extract_references_from_text(
+                    path,
+                    text,
+                    comment_start,
+                    line_num,
+                    &file_code_mask,
+                    reqs,
+                );
+            }
+        }
+        return;
+    }
 
     // Scan for comments and extract references
     for (line_idx, line) in content.lines().enumerate() {
         let line_num = LineNumber::from_zero_based(line_idx);
         let line_start = line_starts.line_start_for_index(line_idx);
 
-        if is_yaml {
-            // YAML uses # as its only comment syntax; skip // and /* */ scanning
-            // entirely to avoid false positives (e.g. URLs containing //).
-            if let Some(comment_pos) = find_yaml_comment_start(line) {
-                let comment = &line[comment_pos..];
-                let comment_start = line_start.add(comment_pos);
+        // Check for line comments (// or ///)
+        if let Some(comment_pos) = line.find("//") {
+            let comment = &line[comment_pos..];
+            let comment_start = line_start.add(comment_pos);
 
-                if check_ignore_directives(comment, line_num, &mut ignore_state) {
-                    extract_references_from_text(
-                        path,
-                        comment,
-                        comment_start,
-                        line_num,
-                        &file_code_mask,
-                        reqs,
-                    );
-                }
-            }
-        } else {
-            // Check for line comments (// or ///)
-            if let Some(comment_pos) = line.find("//") {
-                let comment = &line[comment_pos..];
-                let comment_start = line_start.add(comment_pos);
-
-                if check_ignore_directives(comment, line_num, &mut ignore_state) {
-                    extract_references_from_text(
-                        path,
-                        comment,
-                        comment_start,
-                        line_num,
-                        &file_code_mask,
-                        reqs,
-                    );
-                }
+            if check_ignore_directives(comment, line_num, &mut ignore_state) {
+                extract_references_from_text(
+                    path,
+                    comment,
+                    comment_start,
+                    line_num,
+                    &file_code_mask,
+                    reqs,
+                );
             }
         }
     }
 
     // Handle block comments /* */ — not applicable to YAML.
-    if !is_yaml {
+    {
         let mut in_block_comment = false;
         let mut block_start = 0;
         let mut block_line = LineNumber::from_one_based(1);
@@ -541,6 +604,7 @@ fn extract_references_from_text(
 
                         // Continue reading rule ID
                         let mut final_idx = end_idx;
+                        let mut further_ids = Vec::new();
                         while let Some(&(idx, c)) = chars.peek() {
                             final_idx = idx;
                             if c == ']' {
@@ -550,6 +614,14 @@ fn extract_references_from_text(
                                 req_id.push(c);
                                 chars.next();
                             } else {
+                                if c == ' '
+                                    && is_valid_req_id(&req_id)
+                                    && let Some(further) = further_req_ids(&chars)
+                                {
+                                    chars = further.rest;
+                                    final_idx = further.close_idx;
+                                    further_ids = further.ids;
+                                }
                                 break; // invalid char
                             }
                         }
@@ -563,14 +635,16 @@ fn extract_references_from_text(
                                 final_idx,
                             );
                             if let Some(rule_id) = parse_rule_id(&req_id) {
-                                reqs.references.push(ReqReference {
-                                    prefix: prefix.clone(),
-                                    verb,
-                                    req_id: rule_id,
-                                    file: path.to_path_buf(),
-                                    line: location.line().as_usize(),
-                                    span: location.span().into(),
-                                });
+                                for rule_id in std::iter::once(rule_id).chain(further_ids) {
+                                    reqs.references.push(ReqReference {
+                                        prefix: prefix.clone(),
+                                        verb,
+                                        req_id: rule_id,
+                                        file: path.to_path_buf(),
+                                        line: location.line().as_usize(),
+                                        span: location.span().into(),
+                                    });
+                                }
                             }
                         } else {
                             let location = RefLocation::from_relative_indices(
@@ -728,8 +802,7 @@ fn extract_relation_annotations(
 }
 
 // r[impl ref.syntax.req-id+3]
-#[cfg(not(feature = "reverse"))]
-fn is_valid_req_id(req_id: &str) -> bool {
+pub(crate) fn is_valid_req_id(req_id: &str) -> bool {
     let Some(parsed) = parse_rule_id(req_id) else {
         return false;
     };
@@ -1215,6 +1288,69 @@ pub fn reconnect() {}
         let reqs = Reqs::extract_from_content(Path::new("config.yaml"), content);
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs.references[0].req_id, "yaml.inline");
+    }
+
+    fn named(reqs: &Reqs) -> Vec<(RefVerb, &str, u32)> {
+        reqs.references
+            .iter()
+            .map(|r| (r.verb, r.req_id.base.as_str(), r.req_id.version))
+            .collect()
+    }
+
+    #[test]
+    fn test_bracket_with_verb_and_several_ids_names_each() {
+        for verb in [
+            RefVerb::Impl,
+            RefVerb::Verify,
+            RefVerb::Depends,
+            RefVerb::Related,
+        ] {
+            let content = format!("// r[{verb} a.one+2 b.two+1]\nfn f() {{}}\n");
+            let reqs = Reqs::extract_from_content(Path::new("test.rs"), &content);
+            assert_eq!(
+                named(&reqs),
+                [(verb, "a.one", 2), (verb, "b.two", 1)],
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_helm_template_comments_are_read_in_yaml() {
+        let content = "{{/* r[impl c.helm+1] */}}\n{{- /* r[impl c.trimmed+1] */ -}}\n# r[impl f.yamlhash+1]\nkind: Deployment\n";
+        for file in ["deploy.yaml", "deploy.yml"] {
+            let reqs = Reqs::extract_from_content(Path::new(file), content);
+            assert_eq!(
+                named(&reqs),
+                [
+                    (RefVerb::Impl, "c.helm", 1),
+                    (RefVerb::Impl, "c.trimmed", 1),
+                    (RefVerb::Impl, "f.yamlhash", 1),
+                ],
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tpl_files_are_read_with_helm_template_comments() {
+        assert!(crate::is_supported_extension(std::ffi::OsStr::new("tpl")));
+        let content = "{{/* r[impl d.tpl+1] */}}\n{{- define \"app.name\" -}}\napp\n{{- end -}}\n";
+        let reqs = Reqs::extract_from_content(Path::new("_helpers.tpl"), content);
+        assert_eq!(named(&reqs), [(RefVerb::Impl, "d.tpl", 1)]);
+    }
+
+    #[test]
+    fn test_bracket_whose_second_word_is_no_req_id_is_read_as_before() {
+        let content = "// r[impl a.one+2 2nd-word]\nfn f() {}\n";
+        let reqs = Reqs::extract_from_content(Path::new("test.rs"), content);
+        // The tree-sitter build drops such a bracket; the text build reads its first id.
+        #[cfg(feature = "reverse")]
+        let expected: [(RefVerb, &str, u32); 0] = [];
+        #[cfg(not(feature = "reverse"))]
+        let expected = [(RefVerb::Impl, "a.one", 2)];
+        assert_eq!(named(&reqs), expected);
+        assert_eq!(reqs.warnings.len(), 0);
     }
 
     #[test]
