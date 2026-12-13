@@ -130,6 +130,8 @@ A requirement reference MUST be written as `PREFIX[VERB REQ]` within a comment, 
 > VERB indicates the relationship type (impl, verify, depends, related).
 > 
 > If omitted, defaults to `impl`.
+>
+> After a VERB, a bracket MAY name several requirement IDs, each separated from the next by one space. Each ID is referenced with that VERB: `r[verify auth.login+2 auth.session]` verifies both `auth.login+2` and `auth.session`.
 
 > r[ref.syntax.req-id+3]
 > REQ is a requirement ID consisting of one or more segments separated by dots, optionally followed by a version suffix.
@@ -147,6 +149,7 @@ A requirement reference MUST be written as `PREFIX[VERB REQ]` within a comment, 
 > // h2[impl api.v1.users]               // http2 spec (prefix "h2")
 > // r[message.hello.timing]: send Hello immediately
 > // See r[auth.requirements] for details.
+> // r[verify auth.login+2 auth.session] // two references, both verify
 > ```
 >
 > Invalid:
@@ -155,7 +158,7 @@ A requirement reference MUST be written as `PREFIX[VERB REQ]` within a comment, 
 > // r[verify user.profile!update] // exclamation mark not allowed
 > // r[depends .crypto.algorithm]  // leading dot
 > // r[impl api.users.]            // trailing dot
-> // r[verify user profile.update] // space not allowed
+> // r[impl auth.session+0]        // version 0 not allowed
 > // r[impl auth.🔐.token]         // emoji not allowed
 > // r[verify café.menu]           // accented characters not allowed
 > ```
@@ -264,6 +267,10 @@ Tracey MUST use tree-sitter for parsing source code to extract comments. This en
 > | Python     | `.py`                   | `#`, `""" """`                    |
 > | TypeScript | `.ts`, `.tsx`, `.mts`   | `//`, `/* */`                     |
 > | JavaScript | `.js`, `.jsx`, `.cjs`   | `//`, `/* */`                     |
+> | YAML       | `.yml`, `.yaml`         | `#`, `{{/* */}}`, `{{- /* */ -}}` |
+> | Helm       | `.tpl`                  | `{{/* */}}`, `{{- /* */ -}}`      |
+>
+> In `.yml` and `.yaml` files, Helm template comments `{{/* ... */}}` and `{{- /* ... */ -}}` are read beside `#` comments. When the YAML parser fails on template syntax, `#` comments are read line by line. `.tpl` files are read for Helm template comments only.
 
 > r[ref.parser.unified]
 > The same tree-sitter based extraction MUST be used for both forward traceability (finding which requirements are implemented) and reverse traceability (finding which code units have requirement annotations).
