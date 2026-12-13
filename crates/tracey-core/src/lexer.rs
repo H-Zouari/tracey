@@ -7,7 +7,7 @@ use crate::RuleId;
 use crate::parse_rule_id;
 use crate::positions::ByteSpan;
 #[cfg(not(feature = "reverse"))]
-use crate::positions::{ByteOffset, LineNumber, LineStarts, RefLocation};
+use crate::positions::{ByteOffset, Comment, LineNumber, LineStarts, RefLocation};
 use crate::sources::{ExtractionResult, Sources};
 use eyre::Result;
 use facet::Facet;
@@ -347,6 +347,7 @@ fn check_ignore_directives(text: &str, line: LineNumber, state: &mut IgnoreState
 /// least one whitespace character, AND is not inside a single- or double-quoted
 /// scalar.  A bare `#` embedded in a plain scalar — e.g. `url: http://x/#frag`
 /// — is NOT a comment.
+#[cfg(not(feature = "reverse"))]
 fn find_yaml_comment_start(line: &str) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
@@ -369,14 +370,19 @@ fn find_yaml_comment_start(line: &str) -> Option<usize> {
     None
 }
 
-/// Byte ranges of the `#` comments of a YAML file, found line by line.
-pub(crate) fn yaml_hash_comments(content: &str) -> Vec<std::ops::Range<usize>> {
+/// The `#` comments of the YAML `text`, which starts at byte `offset` of the file.
+#[cfg(not(feature = "reverse"))]
+fn yaml_hash_comments(text: &str, offset: usize, line_starts: &LineStarts) -> Vec<Comment> {
     let mut comments = Vec::new();
-    let mut line_start = 0;
-    for line in content.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\n', '\r']);
-        if let Some(comment_pos) = find_yaml_comment_start(text) {
-            comments.push(line_start + comment_pos..line_start + text.len());
+    let mut line_start = offset;
+    for line in text.split_inclusive('\n') {
+        let line_text = line.trim_end_matches(['\n', '\r']);
+        if let Some(comment_pos) = find_yaml_comment_start(line_text) {
+            let start = line_start + comment_pos;
+            comments.push(Comment {
+                bytes: start..line_start + line_text.len(),
+                line: line_starts.line_number_for_offset(ByteOffset::from_usize(start)),
+            });
         }
         line_start += line.len();
     }
@@ -394,26 +400,35 @@ fn extract_from_content_text_based(path: &Path, content: &str, reqs: &mut Reqs) 
 
     let mut ignore_state = IgnoreState::default();
 
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let is_yaml = matches!(ext, "yml" | "yaml");
+    let is_yaml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "yml" | "yaml"));
 
-    if crate::languages::reads_helm_comments(ext) {
-        let mut comments = crate::helm::helm_comments(content);
-        if is_yaml {
-            // YAML uses # as its only comment syntax; skip // and /* */ scanning
-            // entirely to avoid false positives (e.g. URLs containing //).
-            comments.extend(yaml_hash_comments(content));
+    let listed_comments = match crate::helm::HelmTemplate::parse(path, content) {
+        Some(template) => {
+            let mut comments = template.comments;
+            for yaml in &template.yaml {
+                let text = &content[yaml.start_byte..yaml.end_byte];
+                comments.extend(yaml_hash_comments(text, yaml.start_byte, &line_starts));
+            }
+            comments.sort_by_key(|comment| comment.bytes.start);
+            Some(comments)
         }
-        for comment in crate::helm::in_file_order(comments) {
-            let comment_start = ByteOffset::from_usize(comment.start);
-            let line_num = line_starts.line_number_for_offset(comment_start);
-            let text = &content[comment];
-            if check_ignore_directives(text, line_num, &mut ignore_state) {
+        // YAML uses # as its only comment syntax; skip // and /* */ scanning
+        // entirely to avoid false positives (e.g. URLs containing //).
+        None if is_yaml => Some(yaml_hash_comments(content, 0, &line_starts)),
+        None => None,
+    };
+    if let Some(comments) = listed_comments {
+        for comment in comments {
+            let text = &content[comment.bytes.clone()];
+            if check_ignore_directives(text, comment.line, &mut ignore_state) {
                 extract_references_from_text(
                     path,
                     text,
-                    comment_start,
-                    line_num,
+                    ByteOffset::from_usize(comment.bytes.start),
+                    comment.line,
                     &file_code_mask,
                     reqs,
                 );
@@ -1318,7 +1333,7 @@ pub fn reconnect() {}
     #[test]
     fn test_helm_template_comments_are_read_in_yaml() {
         let content = "{{/* r[impl c.helm+1] */}}\n{{- /* r[impl c.trimmed+1] */ -}}\n# r[impl f.yamlhash+1]\nkind: Deployment\n";
-        for file in ["deploy.yaml", "deploy.yml"] {
+        for file in ["templates/deploy.yaml", "templates/deploy.yml"] {
             let reqs = Reqs::extract_from_content(Path::new(file), content);
             assert_eq!(
                 named(&reqs),
@@ -1338,6 +1353,49 @@ pub fn reconnect() {}
         let content = "{{/* r[impl d.tpl+1] */}}\n{{- define \"app.name\" -}}\napp\n{{- end -}}\n";
         let reqs = Reqs::extract_from_content(Path::new("_helpers.tpl"), content);
         assert_eq!(named(&reqs), [(RefVerb::Impl, "d.tpl", 1)]);
+    }
+
+    #[test]
+    fn test_helm_template_gives_every_reference_at_its_line() {
+        let lines = [
+            "{{/* r[impl h.template-comment+1] */}}",
+            "apiVersion: apps/v1",
+            "metadata:",
+            "  name: {{ include \"app.name\" . }}",
+            "  # r[impl h.hash-between-actions+1]",
+            "spec:",
+            "  replicas: {{ .Values.replicas }} # r[impl h.hash-after-action+1]",
+            "{{- /* r[impl h.trimmed-comment+1] */ -}}",
+            "  template:",
+            "    {{- if .Values.enabled }}",
+            "    # r[impl h.hash-in-if+1]",
+            "    {{- end }}",
+        ];
+        let content = lines.join("\n") + "\n";
+        let reqs =
+            Reqs::extract_from_content(Path::new("chart/templates/deployment.yaml"), &content);
+        let found: Vec<(&str, usize)> = reqs
+            .references
+            .iter()
+            .map(|r| (r.req_id.base.as_str(), r.line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("h.template-comment", 1),
+                ("h.hash-between-actions", 5),
+                ("h.hash-after-action", 7),
+                ("h.trimmed-comment", 8),
+                ("h.hash-in-if", 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_yaml_under_no_templates_folder_is_read_as_plain_yaml() {
+        let content = "# r[impl p.hash+1]\nkey: value\n{{/* r[impl p.template-comment+1] */}}\n";
+        let reqs = Reqs::extract_from_content(Path::new("config/settings.yaml"), content);
+        assert_eq!(named(&reqs), [(RefVerb::Impl, "p.hash", 1)]);
     }
 
     #[test]

@@ -2868,6 +2868,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "helm-schema-template-grammar"
+version = "0.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "555c80209317874e52ca1746b4039ac885ab3b851c46cc0ab6f1fb4a2d2522f7"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6051,6 +6061,7 @@ dependencies = [
  "eyre",
  "facet",
  "globset",
+ "helm-schema-template-grammar",
  "html-escape",
  "ignore",
  "marq",

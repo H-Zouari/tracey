@@ -65,6 +65,7 @@ marq = { workspace = true }
 pulldown-cmark = { workspace = true }
 strictdoc-parser = { workspace = true }
 arborium-tree-sitter = { workspace = true }
+helm-schema-template-grammar = { workspace = true }
 arborium-typst = { workspace = true }
 html-escape = { workspace = true }
 async-trait = { workspace = true }

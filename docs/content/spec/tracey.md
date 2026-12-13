@@ -271,11 +271,11 @@ Tracey MUST use tree-sitter for parsing source code to extract comments. This en
 > | Python     | `.py`                   | `#`, `""" """`                    |
 > | TypeScript | `.ts`, `.tsx`, `.mts`   | `//`, `/* */`                     |
 > | JavaScript | `.js`, `.jsx`, `.cjs`   | `//`, `/* */`                     |
-> | YAML       | `.yml`, `.yaml`         | `#`, `{{/* */}}`, `{{- /* */ -}}` |
-> | Helm       | `.tpl`                  | `{{/* */}}`, `{{- /* */ -}}`      |
+> | YAML       | `.yml`, `.yaml`         | `#`                               |
+> | Helm       | `.tpl`; `.yml`, `.yaml` in a `templates` folder | `{{/* */}}`, `{{- /* */ -}}`; `#` in `.yml`, `.yaml` |
 > | JSON5      | `.json5`                | `//`, `/* */`                     |
 >
-> In `.yml` and `.yaml` files, Helm template comments `{{/* ... */}}` and `{{- /* ... */ -}}` are read beside `#` comments. When the YAML parser fails on template syntax, `#` comments are read line by line. `.tpl` files are read for Helm template comments only.
+> A Helm template is a `.tpl` file, or a `.yml` or `.yaml` file with a folder named `templates` above it. A Go template parser reads its template comments `{{/* ... */}}` and `{{- /* ... */ -}}`. In a `.yml` or `.yaml` Helm template, the YAML parser reads the text between template actions, and its `#` comments are read at their lines. A `.tpl` file is read for template comments only. Any other `.yml` or `.yaml` file is plain YAML: only its `#` comments are read.
 
 > r[ref.parser.unified]
 > The same tree-sitter based extraction MUST be used for both forward traceability (finding which requirements are implemented) and reverse traceability (finding which code units have requirement annotations).

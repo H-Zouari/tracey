@@ -14,13 +14,13 @@
 //! - Code added without updating the spec
 //! - Potential dead code or technical debt
 
+use crate::helm::HelmTemplate;
 use crate::injections::parse_injections;
 use crate::languages::Lang;
 use crate::lexer::{further_req_ids, is_valid_req_char, is_valid_req_id};
-use crate::positions::{ByteOffset, LineNumber, LineStarts, RefLocation};
+use crate::positions::{ByteOffset, Comment, LineNumber, RefLocation};
 use crate::{RuleId, parse_rule_id};
-use arborium::tree_sitter::{Language, Node, Parser};
-use std::ops::Range;
+use arborium::tree_sitter::{Language, Node, Parser, Range, Tree};
 use std::path::{Path, PathBuf};
 
 /// A semantic unit of code (function, struct, impl, etc.)
@@ -154,13 +154,29 @@ thread_local! {
     static PARSER: std::cell::RefCell<Parser> = std::cell::RefCell::new(Parser::new());
 }
 
-fn parse(language: &Language, source: &str) -> Option<arborium::tree_sitter::Tree> {
+fn parse(language: &Language, source: &str) -> Option<Tree> {
+    parse_ranges(language, source, &[])
+}
+
+/// Parses only `ranges` of `source`; no range parses all of it.
+fn parse_ranges(language: &Language, source: &str, ranges: &[Range]) -> Option<Tree> {
     PARSER.with_borrow_mut(|parser| {
         parser
             .set_language(language)
             .expect("Failed to load grammar");
+        parser
+            .set_included_ranges(ranges)
+            .expect("ranges are in file order and do not overlap");
         parser.parse(source, None)
     })
+}
+
+fn host_tree(language: &Language, source: &str, template: Option<&HelmTemplate>) -> Option<Tree> {
+    match template {
+        None => parse(language, source),
+        Some(template) if template.yaml.is_empty() => None,
+        Some(template) => parse_ranges(language, source, &template.yaml),
+    }
 }
 
 fn units_with(
@@ -209,68 +225,24 @@ pub fn extract(path: &Path, source: &str) -> CodeUnits {
 
 pub fn extract_file(path: &Path, source: &str) -> (CodeUnits, ExtractedRefs) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let (units, comments) = match crate::languages::for_ext(ext) {
-        Some(lang) => {
-            let language: Language = (lang.grammar)().into();
-            let Some(tree) = parse(&language, source) else {
-                return (CodeUnits::new(), ExtractedRefs::default());
-            };
+    let template = HelmTemplate::parse(path, source);
+    let mut units = CodeUnits::new();
+    let mut comments = Vec::new();
+    if let Some(lang) = crate::languages::for_ext(ext) {
+        let language: Language = (lang.grammar)().into();
+        if let Some(tree) = host_tree(&language, source, template.as_ref()) {
             let injections = lang
                 .injections
                 .map(|query| parse_injections(query, &language, tree.root_node(), source))
                 .unwrap_or_default();
-            let (units, comments) =
+            let (host_units, nodes) =
                 units_and_comments_of_tree(path, source, lang, tree.root_node(), &injections);
-            (units, comments_of_tree(ext, source, tree.root_node(), &comments))
-        }
-        None => (CodeUnits::new(), Vec::new()),
-    };
-    (units, refs_of_comments(source, comments_in_file(ext, source, comments)))
-}
-
-struct Comment {
-    bytes: Range<usize>,
-    line: LineNumber,
-}
-
-impl Comment {
-    fn of_node(node: &Node) -> Self {
-        Self {
-            bytes: node.byte_range(),
-            line: LineNumber::from_zero_based(node.start_position().row),
+            units = host_units;
+            comments.extend(nodes.iter().map(Comment::of_node));
         }
     }
-}
-
-fn comments_of_tree(ext: &str, source: &str, root: Node, nodes: &[Node]) -> Vec<Comment> {
-    if root.has_error() && crate::languages::reads_helm_comments(ext) {
-        // The YAML grammar finds no comment at all in a Helm template, whose `{{ }}` actions are no valid YAML.
-        let lines = LineStarts::from_content(source);
-        return crate::lexer::yaml_hash_comments(source)
-            .into_iter()
-            .map(|bytes| Comment {
-                line: lines.line_number_for_offset(ByteOffset::from_usize(bytes.start)),
-                bytes,
-            })
-            .collect();
-    }
-    nodes.iter().map(Comment::of_node).collect()
-}
-
-fn comments_in_file(ext: &str, source: &str, grammar_comments: Vec<Comment>) -> Vec<Comment> {
-    if !crate::languages::reads_helm_comments(ext) {
-        return grammar_comments;
-    }
-    let mut ranges = crate::helm::helm_comments(source);
-    ranges.extend(grammar_comments.into_iter().map(|comment| comment.bytes));
-    let lines = LineStarts::from_content(source);
-    crate::helm::in_file_order(ranges)
-        .into_iter()
-        .map(|bytes| Comment {
-            line: lines.line_number_for_offset(ByteOffset::from_usize(bytes.start)),
-            bytes,
-        })
-        .collect()
+    comments.extend(template.into_iter().flat_map(|template| template.comments));
+    (units, refs_of_comments(source, comments))
 }
 
 /// No-op code-unit extractor for config/data languages (YAML, JSON5).
@@ -1567,27 +1539,25 @@ pub fn extract_refs(path: &Path, source: &str) -> Vec<FullReqRef> {
 /// Extract all requirement references and malformed-reference warnings.
 pub fn extract_refs_with_warnings(path: &Path, source: &str) -> ExtractedRefs {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-
-    let grammar_comments = match crate::languages::for_ext(ext) {
-        Some(lang) => {
-            let language: Language = (lang.grammar)().into();
-            let Some(tree) = parse(&language, source) else {
-                return ExtractedRefs::default();
-            };
+    let template = HelmTemplate::parse(path, source);
+    let mut comments = Vec::new();
+    if let Some(lang) = crate::languages::for_ext(ext) {
+        let language: Language = (lang.grammar)().into();
+        if let Some(tree) = host_tree(&language, source, template.as_ref()) {
             let injections = lang
                 .injections
                 .map(|query| parse_injections(query, &language, tree.root_node(), source))
                 .unwrap_or_default();
-            let mut comments = Vec::new();
-            collect_comment_nodes(tree.root_node(), &mut comments);
+            let mut nodes = Vec::new();
+            collect_comment_nodes(tree.root_node(), &mut nodes);
             for injection in &injections {
-                collect_comment_nodes(injection.tree.root_node(), &mut comments);
+                collect_comment_nodes(injection.tree.root_node(), &mut nodes);
             }
-            comments_of_tree(ext, source, tree.root_node(), &comments)
+            comments.extend(nodes.iter().map(Comment::of_node));
         }
-        None => Vec::new(),
-    };
-    refs_of_comments(source, comments_in_file(ext, source, grammar_comments))
+    }
+    comments.extend(template.into_iter().flat_map(|template| template.comments));
+    refs_of_comments(source, comments)
 }
 
 fn refs_of_comments(source: &str, mut comments: Vec<Comment>) -> ExtractedRefs {

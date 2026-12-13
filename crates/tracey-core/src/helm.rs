@@ -1,59 +1,140 @@
-//! Helm template comments: `{{/* … */}}`, and with trim markers `{{- /* … */ -}}`.
+//! Helm templates: which files they are, and what the Go template grammar finds in them.
 
-use std::ops::Range;
+use crate::positions::Comment;
+use arborium_tree_sitter::{Language, Node, Parser, Point, Range};
+use std::path::Path;
 
-/// Byte ranges of the Helm template comments in `source`, delimiters included.
-// Go's text/template lexer rules, `lexLeftDelim` and `lexComment`: https://go.dev/src/text/template/parse/lex.go
-pub(crate) fn helm_comments(source: &str) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(open) = source[from..].find("{{").map(|at| from + at) {
-        match helm_comment_end(source, open) {
-            Some(end) => {
-                found.push(open..end);
-                from = end;
+thread_local! {
+    static PARSER: std::cell::RefCell<Parser> = std::cell::RefCell::new({
+        let mut parser = Parser::new();
+        let language: Language = helm_schema_template_grammar::go_template::language().into();
+        parser
+            .set_language(&language)
+            .expect("Failed to load the Go template grammar");
+        parser
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateKind {
+    Yaml,
+    Tpl,
+}
+
+impl TemplateKind {
+    fn of_path(path: &Path) -> Option<Self> {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("tpl") => Some(Self::Tpl),
+            Some("yaml" | "yml")
+                if path
+                    .ancestors()
+                    .skip(1)
+                    .any(|folder| folder.file_name().is_some_and(|name| name == "templates")) =>
+            {
+                Some(Self::Yaml)
             }
-            None => from = open + 2,
+            _ => None,
         }
     }
-    found
 }
 
-fn helm_comment_end(source: &str, open: usize) -> Option<usize> {
-    let after_open = &source[open + 2..];
-    let body = match after_open.strip_prefix('-') {
-        Some(rest) if rest.starts_with(is_go_space) => &rest[1..],
-        _ => after_open,
-    };
-    let inner = body.strip_prefix("/*")?;
-    let close = inner.find("*/")?;
-    let after_close = &inner[close + 2..];
-    let closing_delimiter = if after_close.starts_with("}}") {
-        "}}".len()
-    } else if after_close.starts_with(is_go_space) && after_close[1..].starts_with("-}}") {
-        " -}}".len()
-    } else {
-        return None;
-    };
-    Some(source.len() - after_close.len() + closing_delimiter)
+pub(crate) struct HelmTemplate {
+    pub(crate) comments: Vec<Comment>,
+    pub(crate) yaml: Vec<Range>,
 }
 
-fn is_go_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\r' | '\n')
-}
-
-/// Sorts comment ranges into file order and drops the part of each that lies
-/// inside an earlier one, so text two comment syntaxes both enclose is read once.
-pub(crate) fn in_file_order(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    ranges.sort_by_key(|range| range.start);
-    let mut read_to = 0;
-    let mut ordered = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let start = range.start.max(read_to);
-        if start < range.end {
-            read_to = range.end;
-            ordered.push(start..range.end);
+impl HelmTemplate {
+    /// `None` when the file at `path` is no Helm template.
+    pub(crate) fn parse(path: &Path, source: &str) -> Option<Self> {
+        let kind = TemplateKind::of_path(path)?;
+        let tree = PARSER.with_borrow_mut(|parser| {
+            parser
+                .parse(source, None)
+                .expect("a parser with a language and no cancellation always returns a tree")
+        });
+        let mut comments = Vec::new();
+        let mut text = TextBetweenActions::new();
+        let mut cursor = tree.root_node().walk();
+        loop {
+            let node = cursor.node();
+            if node.kind() == "comment" {
+                comments.push(Comment::of_node(&node));
+            } else if node.child_count() == 0 {
+                text.read(&node);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    let yaml = match kind {
+                        TemplateKind::Yaml => text.finish(source),
+                        TemplateKind::Tpl => Vec::new(),
+                    };
+                    return Some(Self { comments, yaml });
+                }
+            }
         }
     }
-    ordered
+}
+
+enum Position {
+    InText { start: usize, start_point: Point },
+    InAction,
+}
+
+struct TextBetweenActions {
+    position: Position,
+    ranges: Vec<Range>,
+}
+
+impl TextBetweenActions {
+    fn new() -> Self {
+        Self {
+            position: Position::InText {
+                start: 0,
+                start_point: Point::new(0, 0),
+            },
+            ranges: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, token: &Node) {
+        match (&self.position, token.kind()) {
+            (Position::InText { start, start_point }, "{{" | "{{-") => {
+                self.push(*start, *start_point, token.start_byte(), token.start_position());
+                self.position = Position::InAction;
+            }
+            (Position::InAction, "}}" | "-}}") => {
+                self.position = Position::InText {
+                    start: token.end_byte(),
+                    start_point: token.end_position(),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, source: &str) -> Vec<Range> {
+        if let Position::InText { start, start_point } = self.position {
+            self.push(start, start_point, source.len(), end_point(source));
+        }
+        self.ranges
+    }
+
+    fn push(&mut self, start_byte: usize, start_point: Point, end_byte: usize, end_point: Point) {
+        if start_byte < end_byte {
+            self.ranges.push(Range {
+                start_byte,
+                end_byte,
+                start_point,
+                end_point,
+            });
+        }
+    }
+}
+
+fn end_point(source: &str) -> Point {
+    let last_line_start = source.rfind('\n').map_or(0, |newline| newline + 1);
+    Point::new(source.matches('\n').count(), source.len() - last_line_start)
 }
