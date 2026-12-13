@@ -3,9 +3,46 @@
 use crate::lexer::{Reqs, extract_from_content};
 use eyre::Result;
 use std::ffi::OsStr;
-#[cfg(feature = "walk")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// A file's path relative to the root of the project the tracer scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPath(PathBuf);
+
+impl ProjectPath {
+    /// The path of `file` relative to `root`; each folder of `root` that `file` is not in is `..`.
+    pub fn of(root: &Path, file: &Path) -> Self {
+        let root: Vec<Component> = root.components().collect();
+        let file: Vec<Component> = file.components().collect();
+        let shared = root
+            .iter()
+            .zip(&file)
+            .take_while(|(in_root, in_file)| in_root == in_file)
+            .count();
+        Self(
+            std::iter::repeat_n(Component::ParentDir, root.len() - shared)
+                .chain(file[shared..].iter().copied())
+                .collect(),
+        )
+    }
+
+    /// `path` as given, which the caller states is relative to the project root.
+    pub fn from_relative(path: &Path) -> Self {
+        Self(path.to_path_buf())
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn has_folder(&self, name: &str) -> bool {
+        self.0
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .any(|component| component == Component::Normal(OsStr::new(name)))
+    }
+}
 
 /// r[impl ref.cross-workspace.missing-paths]
 /// Result of extracting requirements, including any warnings about missing files
@@ -29,7 +66,7 @@ pub trait Sources {
     fn extract(self) -> Result<ExtractionResult>;
 }
 
-/// Sources from an explicit list of file paths
+/// Sources from an explicit list of file paths, each relative to the project root
 pub struct PathSources(Vec<PathBuf>);
 
 impl PathSources {
@@ -51,7 +88,12 @@ impl Sources for PathSources {
             self.0.par_iter().try_for_each(|path| -> Result<()> {
                 let content = std::fs::read_to_string(path)?;
                 let mut file_reqs = Reqs::new();
-                extract_from_content(path, &content, &mut file_reqs);
+                extract_from_content(
+                    path,
+                    &ProjectPath::from_relative(path),
+                    &content,
+                    &mut file_reqs,
+                );
 
                 let mut guard = reqs_mutex.lock().unwrap();
                 guard.extend(file_reqs);
@@ -69,7 +111,7 @@ impl Sources for PathSources {
             let mut reqs = Reqs::new();
             for path in self.0 {
                 let content = std::fs::read_to_string(&path)?;
-                extract_from_content(&path, &content, &mut reqs);
+                extract_from_content(&path, &ProjectPath::from_relative(&path), &content, &mut reqs);
             }
             Ok(ExtractionResult {
                 reqs,
@@ -79,7 +121,7 @@ impl Sources for PathSources {
     }
 }
 
-/// In-memory sources (useful for testing, WASM, etc.)
+/// In-memory sources (useful for testing, WASM, etc.), each path relative to the project root
 pub struct MemorySources(Vec<(PathBuf, String)>);
 
 impl MemorySources {
@@ -105,7 +147,7 @@ impl Sources for MemorySources {
     fn extract(self) -> Result<ExtractionResult> {
         let mut reqs = Reqs::new();
         for (path, content) in self.0 {
-            extract_from_content(&path, &content, &mut reqs);
+            extract_from_content(&path, &ProjectPath::from_relative(&path), &content, &mut reqs);
         }
         Ok(ExtractionResult {
             reqs,
@@ -180,6 +222,7 @@ impl Sources for WalkSources {
                 let include_patterns = include_patterns.to_vec();
                 let exclude_patterns = exclude_patterns.to_vec();
                 let root = root.to_path_buf();
+                let project_root = self.root.clone();
 
                 Box::new(move |entry| {
                     let entry = match entry {
@@ -211,7 +254,12 @@ impl Sources for WalkSources {
                     // Read and extract
                     if let Ok(content) = std::fs::read_to_string(path) {
                         let mut file_reqs = Reqs::new();
-                        extract_from_content(path, &content, &mut file_reqs);
+                        extract_from_content(
+                            path,
+                            &ProjectPath::of(&project_root, path),
+                            &content,
+                            &mut file_reqs,
+                        );
 
                         let mut guard = reqs_ref.lock().unwrap();
                         guard.extend(file_reqs);
@@ -675,6 +723,31 @@ mod tests {
                 "crates/tracey/dashboard/src/views/spec.tsx",
                 "crates/tracey/dashboard/src/**/*.tsx"
             ));
+        }
+
+        #[test]
+        fn test_plain_yaml_of_a_project_inside_a_templates_folder_is_read_as_plain_yaml() {
+            use super::super::*;
+
+            let outside = tempfile::tempdir().unwrap();
+            let project = outside.path().join("templates").join("project");
+            std::fs::create_dir_all(project.join("config")).unwrap();
+            std::fs::write(
+                project.join("config").join("settings.yaml"),
+                "# r[impl p.hash+1]\nnote: \"{{/* r[impl p.template-comment+1] */}}\"\n",
+            )
+            .unwrap();
+
+            let result = Reqs::extract(WalkSources::new(&project)).unwrap();
+
+            let ids: Vec<&str> = result
+                .reqs
+                .references
+                .iter()
+                .map(|reference| reference.req_id.base.as_str())
+                .collect();
+            assert_eq!(ids, ["p.hash"]);
+            assert!(result.reqs.warnings.is_empty());
         }
 
         #[test]

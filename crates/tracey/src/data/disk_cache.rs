@@ -130,6 +130,7 @@ fn encode(files: &HashMap<PathBuf, Arc<CachedSourceFile>>, identity: &str) -> Ve
                     out.str(verb);
                 }
                 WarningKind::MalformedReference => out.u8(1),
+                WarningKind::UnreadableYaml => out.u8(2),
             }
         }
         out.usize(file.code_units.len());
@@ -185,6 +186,7 @@ fn decode(bytes: &[u8], identity: &str) -> Option<HashMap<PathBuf, ParsedSource>
             let kind = match input.u8()? {
                 0 => WarningKind::UnknownVerb(input.str()?.to_string()),
                 1 => WarningKind::MalformedReference,
+                2 => WarningKind::UnreadableYaml,
                 _ => return None,
             };
             parse_warnings.push(ParseWarning {

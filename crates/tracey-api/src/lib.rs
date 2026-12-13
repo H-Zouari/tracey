@@ -263,6 +263,31 @@ pub enum ValidationErrorCode {
     ImplInTestFile,
     /// File matched by include/test_include could not be parsed
     IncludeUnparseableFile,
+    /// The YAML grammar could not read a plain YAML file, so none of its comments were read
+    UnreadableYaml,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationSeverity {
+    Error,
+    Warning,
+}
+
+impl ValidationErrorCode {
+    pub fn severity(self) -> ValidationSeverity {
+        match self {
+            Self::UnreadableYaml => ValidationSeverity::Warning,
+            Self::CircularDependency
+            | Self::InvalidNaming
+            | Self::UnknownRequirement
+            | Self::StaleRequirement
+            | Self::RetiredRequirement
+            | Self::DuplicateRequirement
+            | Self::UnknownPrefix
+            | Self::ImplInTestFile
+            | Self::IncludeUnparseableFile => ValidationSeverity::Error,
+        }
+    }
 }
 
 /// Validation results for a spec/implementation pair

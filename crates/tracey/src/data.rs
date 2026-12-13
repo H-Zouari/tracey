@@ -19,7 +19,7 @@ use tracey_core::{
     ParseWarning, RefVerb, ReqDefinition, ReqReference, Reqs, RuleId, RuleIdMatch,
     classify_reference_for_rule, parse_rule_id,
 };
-use tracey_core::{SUPPORTED_EXTENSIONS, is_supported_extension};
+use tracey_core::{ProjectPath, SUPPORTED_EXTENSIONS, is_supported_extension};
 use tracey_core::{
     SlugAllocator, SpecFormat, is_spec_extension, parse_spec_with_flow_steps, parse_weight,
     req_anchor_id,
@@ -41,7 +41,7 @@ use crate::search;
 pub use tracey_api::{
     ApiCodeRef, ApiCodeUnit, ApiConfig, ApiFileData, ApiFileEntry, ApiForwardData, ApiReverseData,
     ApiRule, ApiSpecData, ApiSpecForward, ApiSpecInfo, ApiStaleRef, OutlineCoverage, OutlineEntry,
-    SpecSection, ValidationError, ValidationErrorCode, ValidationResult,
+    SpecSection, ValidationError, ValidationErrorCode, ValidationResult, ValidationSeverity,
 };
 use tracey_proto::{LspDiagnostic, LspFileDiagnostics};
 
@@ -544,6 +544,7 @@ enum SourceLookup {
 
 struct UnparsedSourceFile {
     canonical: PathBuf,
+    in_project: ProjectPath,
     content: String,
     content_hash: u64,
     file_len: u64,
@@ -553,7 +554,7 @@ struct UnparsedSourceFile {
 impl UnparsedSourceFile {
     fn parse(self) -> (PathBuf, Arc<CachedSourceFile>) {
         let (units, extracted) =
-            tracey_core::code_units::extract_file(&self.canonical, &self.content);
+            tracey_core::code_units::extract_file(&self.canonical, &self.in_project, &self.content);
         let reqs = Reqs::from_extracted(&self.canonical, extracted);
         let parsed = CachedSourceFile {
             content_hash: self.content_hash,
@@ -571,6 +572,7 @@ impl UnparsedSourceFile {
 async fn lookup_source_file(
     path: &Path,
     canonical: PathBuf,
+    in_project: ProjectPath,
     overlay: &FileOverlay,
     cache: &mut BuildCache,
     stats: &mut CacheStats,
@@ -593,6 +595,7 @@ async fn lookup_source_file(
         let file_len = content.len() as u64;
         return Ok(SourceLookup::Unparsed(UnparsedSourceFile {
             canonical,
+            in_project,
             content,
             content_hash,
             file_len,
@@ -649,6 +652,7 @@ async fn lookup_source_file(
     stats.reparsed += 1;
     Ok(SourceLookup::Unparsed(UnparsedSourceFile {
         canonical,
+        in_project,
         content,
         content_hash,
         file_len,
@@ -1398,15 +1402,20 @@ async fn scan_impl_files(
     let mut file_contents: BTreeMap<PathBuf, Arc<str>> = BTreeMap::new();
     let mut reqs_by_file: BTreeMap<PathBuf, Reqs> = BTreeMap::new();
     let mut looked_up: Vec<(PathBuf, Result<SourceLookup, String>)> = Vec::new();
+    let abs_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
     for path in files {
         let found = match path.extension() {
             Some(ext) if is_supported_extension(ext) => {
-                let canonical = if overlay_added.contains(&path) {
-                    path.canonicalize().unwrap_or_else(|_| path.clone())
+                let (canonical, in_project) = if overlay_added.contains(&path) {
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let in_project = ProjectPath::of(&abs_root, &canonical);
+                    (canonical, in_project)
                 } else {
-                    path.clone()
+                    (path.clone(), ProjectPath::of(project_root, &path))
                 };
-                lookup_source_file(&path, canonical, overlay, cache, stats)
+                lookup_source_file(&path, canonical, in_project, overlay, cache, stats)
                     .await
                     .map_err(|err| format!("failed to read/parse file: {err}"))
             }
@@ -1900,6 +1909,10 @@ fn collect_source_diagnostic_issues(
                 format!("Unknown verb: '{}'", verb)
             }
             tracey_core::WarningKind::MalformedReference => "Malformed reference".to_string(),
+            tracey_core::WarningKind::UnreadableYaml => format!(
+                "The YAML grammar could not read {}, so its comments were not read",
+                warning.file.display()
+            ),
         };
 
         diagnostics.push(SourceDiagnosticIssue {
@@ -2030,6 +2043,27 @@ fn compute_validation_by_impl(
                 let Some(reqs) = source_reqs_by_file.get(path) else {
                     continue;
                 };
+                for warning in &reqs.warnings {
+                    if !matches!(warning.kind, tracey_core::WarningKind::UnreadableYaml) {
+                        continue;
+                    }
+                    let rel_path = path
+                        .strip_prefix(abs_root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| compute_relative_path(abs_root, path));
+                    errors.push(ValidationError {
+                        code: ValidationErrorCode::UnreadableYaml,
+                        message: format!(
+                            "The YAML grammar could not read {rel_path}, so its comments were not read"
+                        ),
+                        file: Some(rel_path),
+                        line: Some(warning.line),
+                        column: None,
+                        related_rules: Vec::new(),
+                        reference_rule_id: None,
+                        reference_text: None,
+                    });
+                }
                 if reqs.references.is_empty() {
                     continue;
                 }
@@ -2133,14 +2167,18 @@ fn compute_validation_by_impl(
             });
         }
 
-        let error_count = errors.len();
+        let warning_count = errors
+            .iter()
+            .filter(|error| error.code.severity() == ValidationSeverity::Warning)
+            .count();
+        let error_count = errors.len() - warning_count;
         out.insert(
             impl_key.clone(),
             ValidationResult {
                 spec: spec.clone(),
                 impl_name: impl_name.clone(),
                 errors,
-                warning_count: 0,
+                warning_count,
                 error_count,
             },
         );

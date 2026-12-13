@@ -8,7 +8,7 @@ use crate::parse_rule_id;
 use crate::positions::ByteSpan;
 #[cfg(not(feature = "reverse"))]
 use crate::positions::{ByteOffset, Comment, LineNumber, LineStarts, RefLocation};
-use crate::sources::{ExtractionResult, Sources};
+use crate::sources::{ExtractionResult, ProjectPath, Sources};
 use eyre::Result;
 use facet::Facet;
 use std::iter::Peekable;
@@ -132,6 +132,8 @@ pub enum WarningKind {
     UnknownVerb(String),
     /// Malformed reference
     MalformedReference,
+    /// The YAML grammar could not read the file, so none of its comments were read
+    UnreadableYaml,
 }
 
 /// Collection of requirement references extracted from source files
@@ -164,10 +166,10 @@ impl Reqs {
         sources.extract()
     }
 
-    /// Extract requirements from raw content (no I/O)
+    /// Extract requirements from raw content (no I/O); `path` is relative to the project root.
     pub fn extract_from_content(path: &Path, content: &str) -> Self {
         let mut reqs = Reqs::new();
-        extract_from_content(path, content, &mut reqs);
+        extract_from_content(path, &ProjectPath::from_relative(path), content, &mut reqs);
         reqs
     }
 
@@ -182,7 +184,12 @@ impl Reqs {
 ///
 /// When the "reverse" feature is enabled, this uses tree-sitter for proper
 /// comment parsing. Otherwise, falls back to text-based scanning.
-pub(crate) fn extract_from_content(path: &Path, content: &str, reqs: &mut Reqs) {
+pub(crate) fn extract_from_content(
+    path: &Path,
+    in_project: &ProjectPath,
+    content: &str,
+    reqs: &mut Reqs,
+) {
     #[cfg(feature = "reverse")]
     {
         // Use tree-sitter based extraction
@@ -191,14 +198,14 @@ pub(crate) fn extract_from_content(path: &Path, content: &str, reqs: &mut Reqs) 
         // r[impl ref.comments.block]
         reqs.extend(Reqs::from_extracted(
             path,
-            crate::code_units::extract_refs_with_warnings(path, content),
+            crate::code_units::refs_of_file(in_project, content),
         ));
     }
 
     #[cfg(not(feature = "reverse"))]
     {
         // Fallback: text-based scanning
-        extract_from_content_text_based(path, content, reqs);
+        extract_from_content_text_based(path, in_project, content, reqs);
     }
 }
 
@@ -229,7 +236,7 @@ impl Reqs {
                 file: path.to_path_buf(),
                 line: warning.line,
                 span: SourceSpan::new(warning.byte_offset, warning.byte_length),
-                kind: WarningKind::MalformedReference,
+                kind: warning.kind,
             });
         }
         reqs
@@ -390,7 +397,12 @@ fn yaml_hash_comments(text: &str, offset: usize, line_starts: &LineStarts) -> Ve
 }
 
 #[cfg(not(feature = "reverse"))]
-fn extract_from_content_text_based(path: &Path, content: &str, reqs: &mut Reqs) {
+fn extract_from_content_text_based(
+    path: &Path,
+    in_project: &ProjectPath,
+    content: &str,
+    reqs: &mut Reqs,
+) {
     // Track line starts for computing line numbers from byte offsets
     let line_starts = LineStarts::from_content(content);
 
@@ -405,7 +417,7 @@ fn extract_from_content_text_based(path: &Path, content: &str, reqs: &mut Reqs) 
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e, "yml" | "yaml"));
 
-    let listed_comments = match crate::helm::HelmTemplate::parse(path, content) {
+    let listed_comments = match crate::helm::HelmTemplate::parse(in_project, content) {
         Some(template) => {
             let mut comments = template.comments;
             for yaml in &template.yaml {
@@ -1393,9 +1405,28 @@ pub fn reconnect() {}
 
     #[test]
     fn test_yaml_under_no_templates_folder_is_read_as_plain_yaml() {
-        let content = "# r[impl p.hash+1]\nkey: value\n{{/* r[impl p.template-comment+1] */}}\n";
+        let content =
+            "# r[impl p.hash+1]\nkey: value\nnote: \"{{/* r[impl p.template-comment+1] */}}\"\n";
         let reqs = Reqs::extract_from_content(Path::new("config/settings.yaml"), content);
         assert_eq!(named(&reqs), [(RefVerb::Impl, "p.hash", 1)]);
+    }
+
+    #[cfg(feature = "reverse")]
+    #[test]
+    fn test_plain_yaml_the_grammar_rejects_gives_a_warning_and_no_reference() {
+        let content = "# r[impl p.hash+1]\nkey: value\n{{/* r[impl p.template-comment+1] */}}\n";
+        let file = Path::new("config/settings.yaml");
+        let reqs = Reqs::extract_from_content(file, content);
+        assert_eq!(named(&reqs), []);
+        let warnings: Vec<(&Path, &WarningKind)> = reqs
+            .warnings
+            .iter()
+            .map(|warning| (warning.file.as_path(), &warning.kind))
+            .collect();
+        assert!(
+            matches!(warnings.as_slice(), [(warned, WarningKind::UnreadableYaml)] if *warned == file),
+            "{warnings:?}"
+        );
     }
 
     #[test]

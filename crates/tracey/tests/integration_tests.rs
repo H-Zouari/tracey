@@ -915,6 +915,69 @@ run:
 }
 
 #[tokio::test]
+async fn test_validate_warns_of_a_plain_yaml_file_the_yaml_grammar_rejects() {
+    let outside = tempfile::tempdir().expect("Failed to create temp dir");
+    let project = outside.path().join("templates").join("project");
+    std::fs::create_dir_all(project.join("config")).expect("Failed to create config dir");
+    std::fs::copy(fixtures_dir().join("spec.md"), project.join("spec.md"))
+        .expect("Failed to copy spec.md");
+    std::fs::write(
+        project.join("config.styx"),
+        r#"
+specs (
+  {
+    name test
+    include (spec.md)
+    impls (
+      {
+        name rust
+        include (config/**/*.yaml)
+      }
+    )
+  }
+)
+"#,
+    )
+    .expect("Failed to write config");
+    std::fs::write(
+        project.join("config").join("settings.yaml"),
+        "# r[impl auth.login]\nkey: value\n{{/* r[impl auth.session] */}}\n",
+    )
+    .expect("Failed to write settings.yaml");
+
+    let engine = Arc::new(
+        tracey::daemon::Engine::new(project.clone(), project.join("config.styx"))
+            .await
+            .expect("Failed to create engine"),
+    );
+    let service = tracey::daemon::TraceyService::new(engine);
+    let service = common::create_test_rpc_service(service).await;
+
+    let result = rpc(service
+        .client
+        .validate(ValidateRequest {
+            spec: Some("test".to_string()),
+            impl_name: Some("rust".to_string()),
+        })
+        .await);
+
+    let findings: Vec<(ValidationErrorCode, Option<&str>, &str)> = result
+        .errors
+        .iter()
+        .map(|e| (e.code, e.file.as_deref(), e.message.as_str()))
+        .collect();
+    assert_eq!(
+        findings,
+        [(
+            ValidationErrorCode::UnreadableYaml,
+            Some("config/settings.yaml"),
+            "The YAML grammar could not read config/settings.yaml, so its comments were not read",
+        )]
+    );
+    assert_eq!((result.error_count, result.warning_count), (0, 1));
+}
+
+#[tokio::test]
 async fn test_validate_ignores_short_form_prose_unknown_prefix() {
     let (temp, service) = create_isolated_test_service().await;
     let prose_file = temp.path().join("src/prose.rs");

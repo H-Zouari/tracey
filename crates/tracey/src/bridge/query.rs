@@ -670,6 +670,7 @@ impl QueryClient {
                                         .iter()
                                         .filter(|e| {
                                             e.code != ValidationErrorCode::UnknownRequirement
+                                                && e.code.severity() == ValidationSeverity::Error
                                         })
                                         .count(),
                                 };
@@ -809,10 +810,17 @@ fn format_validation_result(result: &tracey_proto::ValidationResult) -> String {
             result.spec, result.impl_name
         )
     } else {
-        let mut output = format!(
-            "✗ {}/{}: {} error(s) found\n",
-            result.spec, result.impl_name, result.error_count
-        );
+        let mut output = if result.error_count == 0 {
+            format!(
+                "✓ {}/{}: No validation errors found, {} warning(s)\n",
+                result.spec, result.impl_name, result.warning_count
+            )
+        } else {
+            format!(
+                "✗ {}/{}: {} error(s) found\n",
+                result.spec, result.impl_name, result.error_count
+            )
+        };
 
         for error in &result.errors {
             let location = match (&error.file, error.line) {

@@ -28,7 +28,7 @@ pub use rule_id::{
     parse_rule_id,
 };
 pub use sources::{
-    ExtractionResult, MemorySources, PathSources, SUPPORTED_EXTENSIONS, Sources,
+    ExtractionResult, MemorySources, PathSources, ProjectPath, SUPPORTED_EXTENSIONS, Sources,
     is_supported_extension,
 };
 pub use spec::{

@@ -17,8 +17,9 @@
 use crate::helm::HelmTemplate;
 use crate::injections::parse_injections;
 use crate::languages::Lang;
-use crate::lexer::{further_req_ids, is_valid_req_char, is_valid_req_id};
+use crate::lexer::{WarningKind, further_req_ids, is_valid_req_char, is_valid_req_id};
 use crate::positions::{ByteOffset, Comment, LineNumber, RefLocation};
+use crate::sources::ProjectPath;
 use crate::{RuleId, parse_rule_id};
 use arborium::tree_sitter::{Language, Node, Parser, Range, Tree};
 use std::path::{Path, PathBuf};
@@ -171,11 +172,58 @@ fn parse_ranges(language: &Language, source: &str, ranges: &[Range]) -> Option<T
     })
 }
 
-fn host_tree(language: &Language, source: &str, template: Option<&HelmTemplate>) -> Option<Tree> {
-    match template {
+enum HostTree {
+    Read(Tree),
+    Nothing,
+    RejectedYaml(FullReqRefWarning),
+}
+
+fn host_tree(
+    path: &ProjectPath,
+    language: &Language,
+    source: &str,
+    template: Option<&HelmTemplate>,
+) -> HostTree {
+    let tree = match template {
         None => parse(language, source),
         Some(template) if template.yaml.is_empty() => None,
         Some(template) => parse_ranges(language, source, &template.yaml),
+    };
+    match tree {
+        None => HostTree::Nothing,
+        Some(tree) if template.is_none() && is_yaml(path) && tree.root_node().has_error() => {
+            HostTree::RejectedYaml(unreadable_yaml(first_rejected(tree.root_node())))
+        }
+        Some(tree) => HostTree::Read(tree),
+    }
+}
+
+fn is_yaml(path: &ProjectPath) -> bool {
+    path.as_path()
+        .extension()
+        .is_some_and(|ext| ext == "yaml" || ext == "yml")
+}
+
+fn first_rejected(root: Node) -> Node {
+    let mut node = root;
+    loop {
+        if node.is_error() || node.is_missing() {
+            return node;
+        }
+        let mut cursor = node.walk();
+        match node.children(&mut cursor).find(|child| child.has_error()) {
+            Some(child) => node = child,
+            None => return node,
+        }
+    }
+}
+
+fn unreadable_yaml(rejected: Node) -> FullReqRefWarning {
+    FullReqRefWarning {
+        line: LineNumber::from_zero_based(rejected.start_position().row).as_usize(),
+        byte_offset: rejected.start_byte(),
+        byte_length: 0,
+        kind: WarningKind::UnreadableYaml,
     }
 }
 
@@ -218,27 +266,39 @@ fn units_and_comments_of_tree<'t>(
     (units, comments)
 }
 
-/// Extract code units from source code, auto-detecting language from file extension
+/// Extract code units from source code, auto-detecting language from file extension;
+/// `path` is relative to the project root.
 pub fn extract(path: &Path, source: &str) -> CodeUnits {
-    extract_file(path, source).0
+    extract_file(path, &ProjectPath::from_relative(path), source).0
 }
 
-pub fn extract_file(path: &Path, source: &str) -> (CodeUnits, ExtractedRefs) {
+/// The code units and references of the file at `path`, which is `in_project` inside the project.
+pub fn extract_file(
+    path: &Path,
+    in_project: &ProjectPath,
+    source: &str,
+) -> (CodeUnits, ExtractedRefs) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let template = HelmTemplate::parse(path, source);
+    let template = HelmTemplate::parse(in_project, source);
     let mut units = CodeUnits::new();
     let mut comments = Vec::new();
     if let Some(lang) = crate::languages::for_ext(ext) {
         let language: Language = (lang.grammar)().into();
-        if let Some(tree) = host_tree(&language, source, template.as_ref()) {
-            let injections = lang
-                .injections
-                .map(|query| parse_injections(query, &language, tree.root_node(), source))
-                .unwrap_or_default();
-            let (host_units, nodes) =
-                units_and_comments_of_tree(path, source, lang, tree.root_node(), &injections);
-            units = host_units;
-            comments.extend(nodes.iter().map(Comment::of_node));
+        match host_tree(in_project, &language, source, template.as_ref()) {
+            HostTree::Read(tree) => {
+                let injections = lang
+                    .injections
+                    .map(|query| parse_injections(query, &language, tree.root_node(), source))
+                    .unwrap_or_default();
+                let (host_units, nodes) =
+                    units_and_comments_of_tree(path, source, lang, tree.root_node(), &injections);
+                units = host_units;
+                comments.extend(nodes.iter().map(Comment::of_node));
+            }
+            HostTree::Nothing => {}
+            HostTree::RejectedYaml(warning) => {
+                return (units, ExtractedRefs::unreadable(warning));
+            }
         }
     }
     comments.extend(template.into_iter().flat_map(|template| template.comments));
@@ -1505,6 +1565,7 @@ impl RefLocation {
             line: self.line().as_usize(),
             byte_offset: self.span().offset().as_usize(),
             byte_length: self.span().length().as_usize(),
+            kind: WarningKind::MalformedReference,
         }
     }
 }
@@ -1514,10 +1575,11 @@ impl RefLocation {
 pub struct FullReqRefWarning {
     /// Line number (1-indexed)
     pub line: usize,
-    /// Byte offset of the malformed reference start
+    /// Byte offset of the place the warning is about
     pub byte_offset: usize,
-    /// Byte length of the malformed reference
+    /// Byte length of the place the warning is about
     pub byte_length: usize,
+    pub kind: WarningKind,
 }
 
 /// Extracted references plus parser warnings.
@@ -1525,6 +1587,15 @@ pub struct FullReqRefWarning {
 pub struct ExtractedRefs {
     pub references: Vec<FullReqRef>,
     pub warnings: Vec<FullReqRefWarning>,
+}
+
+impl ExtractedRefs {
+    fn unreadable(warning: FullReqRefWarning) -> Self {
+        Self {
+            references: Vec::new(),
+            warnings: vec![warning],
+        }
+    }
 }
 
 /// Extract ALL requirement references from a file using tree-sitter
@@ -1536,24 +1607,36 @@ pub fn extract_refs(path: &Path, source: &str) -> Vec<FullReqRef> {
     extract_refs_with_warnings(path, source).references
 }
 
-/// Extract all requirement references and malformed-reference warnings.
+/// Extract all requirement references and warnings; `path` is relative to the project root.
 pub fn extract_refs_with_warnings(path: &Path, source: &str) -> ExtractedRefs {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    refs_of_file(&ProjectPath::from_relative(path), source)
+}
+
+pub(crate) fn refs_of_file(path: &ProjectPath, source: &str) -> ExtractedRefs {
+    let ext = path
+        .as_path()
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
     let template = HelmTemplate::parse(path, source);
     let mut comments = Vec::new();
     if let Some(lang) = crate::languages::for_ext(ext) {
         let language: Language = (lang.grammar)().into();
-        if let Some(tree) = host_tree(&language, source, template.as_ref()) {
-            let injections = lang
-                .injections
-                .map(|query| parse_injections(query, &language, tree.root_node(), source))
-                .unwrap_or_default();
-            let mut nodes = Vec::new();
-            collect_comment_nodes(tree.root_node(), &mut nodes);
-            for injection in &injections {
-                collect_comment_nodes(injection.tree.root_node(), &mut nodes);
+        match host_tree(path, &language, source, template.as_ref()) {
+            HostTree::Read(tree) => {
+                let injections = lang
+                    .injections
+                    .map(|query| parse_injections(query, &language, tree.root_node(), source))
+                    .unwrap_or_default();
+                let mut nodes = Vec::new();
+                collect_comment_nodes(tree.root_node(), &mut nodes);
+                for injection in &injections {
+                    collect_comment_nodes(injection.tree.root_node(), &mut nodes);
+                }
+                comments.extend(nodes.iter().map(Comment::of_node));
             }
-            comments.extend(nodes.iter().map(Comment::of_node));
+            HostTree::Nothing => {}
+            HostTree::RejectedYaml(warning) => return ExtractedRefs::unreadable(warning),
         }
     }
     comments.extend(template.into_iter().flat_map(|template| template.comments));

@@ -275,7 +275,7 @@ Tracey MUST use tree-sitter for parsing source code to extract comments. This en
 > | Helm       | `.tpl`; `.yml`, `.yaml` in a `templates` folder | `{{/* */}}`, `{{- /* */ -}}`; `#` in `.yml`, `.yaml` |
 > | JSON5      | `.json5`                | `//`, `/* */`                     |
 >
-> A Helm template is a `.tpl` file, or a `.yml` or `.yaml` file with a folder named `templates` above it. A Go template parser reads its template comments `{{/* ... */}}` and `{{- /* ... */ -}}`. In a `.yml` or `.yaml` Helm template, the YAML parser reads the text between template actions, and its `#` comments are read at their lines. A `.tpl` file is read for template comments only. Any other `.yml` or `.yaml` file is plain YAML: only its `#` comments are read.
+> A Helm template is a `.tpl` file, or a `.yml` or `.yaml` file with a folder named `templates` between the project root and the file. A Go template parser reads its template comments `{{/* ... */}}` and `{{- /* ... */ -}}`. In a `.yml` or `.yaml` Helm template, the YAML parser reads the text between template actions, and its `#` comments are read at their lines. A `.tpl` file is read for template comments only. Any other `.yml` or `.yaml` file is plain YAML: only its `#` comments are read. When the YAML parser rejects a plain YAML file, none of its comments are read, and `tracey query validate` lists a warning, not an error, that names the file.
 
 > r[ref.parser.unified]
 > The same tree-sitter based extraction MUST be used for both forward traceability (finding which requirements are implemented) and reverse traceability (finding which code units have requirement annotations).

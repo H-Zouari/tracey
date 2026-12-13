@@ -1,8 +1,8 @@
 //! Helm templates: which files they are, and what the Go template grammar finds in them.
 
 use crate::positions::Comment;
+use crate::sources::ProjectPath;
 use arborium_tree_sitter::{Language, Node, Parser, Point, Range};
-use std::path::Path;
 
 thread_local! {
     static PARSER: std::cell::RefCell<Parser> = std::cell::RefCell::new({
@@ -22,17 +22,10 @@ enum TemplateKind {
 }
 
 impl TemplateKind {
-    fn of_path(path: &Path) -> Option<Self> {
-        match path.extension().and_then(|ext| ext.to_str()) {
+    fn of_path(path: &ProjectPath) -> Option<Self> {
+        match path.as_path().extension().and_then(|ext| ext.to_str()) {
             Some("tpl") => Some(Self::Tpl),
-            Some("yaml" | "yml")
-                if path
-                    .ancestors()
-                    .skip(1)
-                    .any(|folder| folder.file_name().is_some_and(|name| name == "templates")) =>
-            {
-                Some(Self::Yaml)
-            }
+            Some("yaml" | "yml") if path.has_folder("templates") => Some(Self::Yaml),
             _ => None,
         }
     }
@@ -45,7 +38,7 @@ pub(crate) struct HelmTemplate {
 
 impl HelmTemplate {
     /// `None` when the file at `path` is no Helm template.
-    pub(crate) fn parse(path: &Path, source: &str) -> Option<Self> {
+    pub(crate) fn parse(path: &ProjectPath, source: &str) -> Option<Self> {
         let kind = TemplateKind::of_path(path)?;
         let tree = PARSER.with_borrow_mut(|parser| {
             parser
