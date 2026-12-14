@@ -561,7 +561,7 @@ fn extract_references_from_text(
             continue;
         }
         // r[impl ref.syntax.brackets+2]
-        // r[impl ref.prefix.matching+2]
+        // r[impl ref.prefix.matching+3]
         // Match any valid prefix (alphanumeric) followed by '['
         // Only start a prefix scan when NOT preceded by a word character,
         // so that identifiers like `slot_count[i]` are not misinterpreted.

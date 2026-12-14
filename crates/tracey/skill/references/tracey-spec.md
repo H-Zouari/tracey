@@ -354,14 +354,14 @@ References to requirement IDs not present in the manifest MUST be reported as in
 r[ref.verb.unknown]
 When an unrecognized verb is encountered, tracey MUST emit a warning but SHOULD still extract the requirement reference.
 
-r[ref.prefix.unknown+2]
-When a reference uses a prefix that does not match any inferred spec marker prefix, tracey MUST report an error indicating the unknown prefix and list the available marker prefixes.
+r[ref.prefix.unknown+3]
+When a reference uses a prefix that does not match the marker prefix of any spec, tracey MUST report an error indicating the unknown prefix and list the available marker prefixes.
 
-r[ref.prefix.matching+2]
-When extracting references from source code, tracey MUST match the reference prefix against marker prefixes inferred from loaded specs to determine which spec requirement sets are candidates.
+r[ref.prefix.matching+3]
+When extracting references from source code, tracey MUST match the reference prefix against the marker prefixes of the loaded specs to determine which spec requirement sets are candidates.
 
-r[ref.prefix.coverage+2]
-When computing coverage, a reference MUST only be counted as covering a requirement if the reference prefix matches the spec's inferred marker prefix and the requirement ID matches a rule in that spec. References with non-matching prefixes MUST be ignored for that spec's coverage computation.
+r[ref.prefix.coverage+3]
+When computing coverage, a reference MUST only be counted as covering a requirement if the reference prefix matches the spec's marker prefix and the requirement ID matches a rule in that spec. References with non-matching prefixes MUST be ignored for that spec's coverage computation.
 
 r[ref.prefix.filter+2]
 When validating a spec/implementation pair, tracey MUST only report "unknown requirement" errors for references whose prefix matches the spec being validated. References with prefixes that belong to other specs MUST be skipped for that validation target (including references that match rules in another spec sharing the same prefix).
@@ -493,8 +493,8 @@ When started without a configuration file, tracey MUST watch for the creation of
 r[config.spec.name]
 Each spec configuration MUST have a `name` field with the spec name.
 
-r[config.spec.prefix+2]
-The `prefix` field in spec configuration is deprecated and MUST be rejected with an error if present. Tracey MUST infer each spec prefix directly from requirement markers in the spec markdown files.
+r[config.spec.prefix+3]
+When the spec files hold requirement definitions, tracey MUST infer the spec's marker prefix from their markers, and MUST reject with an error naming both prefixes a `prefix` field in the spec configuration that differs from it. When the spec files hold no requirement definition, the spec MUST be valid and empty, and its marker prefix MUST be the `prefix` field of the spec configuration, or `r` when that field is absent.
 
 r[config.spec.include]
 Each spec configuration MUST have an `include` field with one or more glob patterns for markdown files containing requirement definitions.
@@ -542,8 +542,8 @@ In this example, `src/auth.rs` may contain `r[impl auth.token]` but `tests/auth_
 
 ### Multiple Specs
 
-r[config.multi-spec.prefix-namespace+2]
-When multiple specs are configured, prefixes are inferred per spec from markdown requirement markers and used to route references to candidate specs. Specs MAY share a prefix; in that case, requirement ID matching determines whether a reference belongs to the validated spec.
+r[config.multi-spec.prefix-namespace+3]
+When multiple specs are configured, each spec's marker prefix (see `config.spec.prefix`) routes references to candidate specs. Specs MAY share a prefix; in that case, requirement ID matching determines whether a reference belongs to the validated spec.
 
 r[config.multi-spec.unique-within-spec]
 Requirement IDs MUST be unique within a single spec. They MAY be duplicated across different specs.

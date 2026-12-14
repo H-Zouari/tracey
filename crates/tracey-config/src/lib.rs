@@ -22,9 +22,7 @@ pub struct SpecConfig {
     /// r[impl config.spec.name]
     pub name: String,
 
-    /// Deprecated: prefix is now inferred from requirement markers in spec files.
-    ///
-    /// If present in config, tracey will report an error and ask you to remove it.
+    /// Marker prefix of a spec with no requirement yet; must match the markers once there are some
     #[facet(default)]
     pub prefix: Option<String>,
 

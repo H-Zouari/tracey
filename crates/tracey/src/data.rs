@@ -2532,7 +2532,7 @@ fn compute_impl_output(
     abs_root: &Path,
     _spec_name: &str,
     impl_name: String,
-    inferred_prefix: &str,
+    marker_prefix: &str,
     extracted_rules: &[Arc<crate::ExtractedRule>],
     refs: Vec<ReqReference>,
     impl_code_units: BTreeMap<PathBuf, Vec<CodeUnit>>,
@@ -2550,7 +2550,7 @@ fn compute_impl_output(
     let mut refs_by_base: HashMap<String, Vec<usize>> = HashMap::new();
     let mut relative_by_file: HashMap<&Path, String> = HashMap::new();
     for r in &refs {
-        if r.prefix != inferred_prefix {
+        if r.prefix != marker_prefix {
             continue;
         }
         let relative_display = relative_by_file
@@ -2727,6 +2727,47 @@ fn compute_impl_output(
     }
 }
 
+const EMPTY_SPEC_PREFIX: &str = "r";
+
+// r[impl config.spec.prefix+3]
+fn spec_marker_prefix(
+    spec_name: &str,
+    configured: Option<&str>,
+    rules: &[Arc<crate::ExtractedRule>],
+) -> Result<String> {
+    let unique_prefixes: BTreeSet<&str> = rules.iter().map(|r| r.prefix.as_str()).collect();
+    let mut prefixes = unique_prefixes.into_iter();
+    match (prefixes.next(), prefixes.next(), configured) {
+        (None, _, Some(configured)) => Ok(configured.to_string()),
+        (None, _, None) => Ok(EMPTY_SPEC_PREFIX.to_string()),
+        (Some(inferred), None, None) => Ok(inferred.to_string()),
+        (Some(inferred), None, Some(configured)) if configured == inferred => {
+            Ok(inferred.to_string())
+        }
+        (Some(inferred), None, Some(configured)) => Err(eyre::eyre!(
+            "Spec '{}' configures `prefix {}`, but its requirement markers use the prefix `{}`.\n\n\
+             Remove the `prefix` field from this spec config, or set it to `{}`.",
+            spec_name,
+            configured,
+            inferred,
+            inferred
+        )),
+        (Some(first), Some(second), _) => {
+            let prefixes = [first, second]
+                .into_iter()
+                .chain(prefixes)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(eyre::eyre!(
+                "Spec '{}' uses multiple requirement marker prefixes ({}). \
+                 Use a single prefix per spec.",
+                spec_name,
+                prefixes
+            ))
+        }
+    }
+}
+
 pub async fn build_dashboard_data(
     project_root: &Path,
     config: &Config,
@@ -2893,17 +2934,6 @@ pub async fn build_dashboard_data_with_overlay_and_cache(
         let spec_name = &spec_config.name;
         let include_patterns: Vec<String> = spec_config.include.to_vec();
 
-        if let Some(prefix) = &spec_config.prefix {
-            // r[impl config.spec.prefix+2]
-            return Err(eyre::eyre!(
-                "Spec '{}' uses deprecated `prefix {}` in config.\n\n\
-                 Remove the `prefix` field from this spec config. Tracey now infers prefixes \
-                 directly from requirement markers in spec files (for example `r[...]`).",
-                spec_name,
-                prefix
-            ));
-        }
-
         // Validate that spec has at least one implementation
         if spec_config.impls.is_empty() {
             return Err(eyre::eyre!(
@@ -2952,31 +2982,16 @@ pub async fn build_dashboard_data_with_overlay_and_cache(
             all_spec_diagnostics.entry(spec_path).or_insert(diagnostics);
         }
 
-        let unique_prefixes: BTreeSet<String> =
-            extracted_rules.iter().map(|r| r.prefix.clone()).collect();
-        let inferred_prefix = match unique_prefixes.len() {
-            0 => {
-                return Err(eyre::eyre!(
-                    "Spec '{}' has no requirement definitions, so tracey cannot infer its marker prefix.",
-                    spec_name
-                ));
-            }
-            1 => unique_prefixes.into_iter().next().unwrap(),
-            _ => {
-                let prefixes = unique_prefixes.into_iter().collect::<Vec<_>>().join(", ");
-                return Err(eyre::eyre!(
-                    "Spec '{}' uses multiple requirement marker prefixes ({}). \
-                     Use a single prefix per spec.",
-                    spec_name,
-                    prefixes
-                ));
-            }
-        };
+        let marker_prefix = spec_marker_prefix(
+            spec_name,
+            spec_config.prefix.as_deref(),
+            &extracted_rules,
+        )?;
         info!(
-            "dashboard build spec extracted spec={} rules={} inferred_prefix={} includes={} walk_full_scan={} elapsed_ms={}",
+            "dashboard build spec extracted spec={} rules={} marker_prefix={} includes={} walk_full_scan={} elapsed_ms={}",
             spec_name,
             extracted_rules.len(),
-            inferred_prefix,
+            marker_prefix,
             include_patterns.len(),
             spec_walk_full_scan,
             spec_start.elapsed().as_millis()
@@ -2984,7 +2999,7 @@ pub async fn build_dashboard_data_with_overlay_and_cache(
 
         api_config.specs.push(ApiSpecInfo {
             name: spec_name.clone(),
-            prefix: inferred_prefix.clone(),
+            prefix: marker_prefix.clone(),
             source: Some(include_patterns.join(", ")),
             source_url: spec_config.source_url.clone(),
             implementations: spec_config.impls.iter().map(|i| i.name.clone()).collect(),
@@ -3136,7 +3151,7 @@ pub async fn build_dashboard_data_with_overlay_and_cache(
 
             let abs_root_cloned = abs_root.clone();
             let spec_name_cloned = spec_name.clone();
-            let inferred_prefix_cloned = inferred_prefix.clone();
+            let marker_prefix_cloned = marker_prefix.clone();
             let extracted_rules_cloned = extracted_rules.clone();
             let impl_name_cloned = impl_name.clone();
             impl_compute_tasks.push(tokio::task::spawn_blocking(move || {
@@ -3144,7 +3159,7 @@ pub async fn build_dashboard_data_with_overlay_and_cache(
                     &abs_root_cloned,
                     &spec_name_cloned,
                     impl_name_cloned,
-                    &inferred_prefix_cloned,
+                    &marker_prefix_cloned,
                     &extracted_rules_cloned,
                     refs,
                     impl_code_units,

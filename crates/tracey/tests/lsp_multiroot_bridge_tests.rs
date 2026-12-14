@@ -550,7 +550,7 @@ async fn test_lsp_file_watcher_detects_spec_change() {
 
 /// Saving fixed config clears `config-error` diagnostics without manual reload.
 ///
-/// 1. Create project with semantically invalid config (deprecated `prefix r`)
+/// 1. Create project with semantically invalid config (`prefix shm` against `r` markers)
 /// 2. Initialize LSP and observe `config-error` diagnostic on config file
 /// 3. Write valid config to disk and send didSave for config file (no reload)
 /// 4. Assert config diagnostics clear
@@ -568,7 +568,7 @@ async fn test_lsp_config_diagnostic_clears_after_save() {
     .expect("write Cargo.toml");
     std::fs::write(
         root.join(".config/tracey/config.styx"),
-        "specs (\n  {\n    name test\n    prefix r\n    include (spec.md)\n    impls (\n      {\n        name rust\n        include (src/**/*.rs)\n      }\n    )\n  }\n)\n",
+        "specs (\n  {\n    name test\n    prefix shm\n    include (spec.md)\n    impls (\n      {\n        name rust\n        include (src/**/*.rs)\n      }\n    )\n  }\n)\n",
     )
     .expect("write invalid config");
     std::fs::write(

@@ -298,7 +298,7 @@ async fn test_daemon_starts_with_semantically_invalid_config() {
 specs (
   {
     name test
-    prefix r
+    prefix shm
     include (spec.md)
     impls (
       {
@@ -323,8 +323,8 @@ specs (
     let health = rpc(rpc_service.client.health().await);
     let config_error = health.config_error.unwrap_or_default();
     assert!(
-        config_error.contains("deprecated `prefix r`"),
-        "Expected config error about deprecated prefix, got: {config_error}"
+        config_error.contains("configures `prefix shm`, but its requirement markers use the prefix `r`"),
+        "Expected config error naming both prefixes, got: {config_error}"
     );
 
     // Service remains responsive even when config is invalid.
@@ -346,7 +346,7 @@ async fn test_reload_with_semantically_invalid_config_keeps_previous_data() {
 specs (
   {
     name test
-    prefix r
+    prefix shm
     include (spec.md)
     impls (
       {
@@ -365,8 +365,8 @@ specs (
     let health = rpc(service.client.health().await);
     let config_error = health.config_error.unwrap_or_default();
     assert!(
-        config_error.contains("deprecated `prefix r`"),
-        "Expected config error about deprecated prefix, got: {config_error}"
+        config_error.contains("configures `prefix shm`, but its requirement markers use the prefix `r`"),
+        "Expected config error naming both prefixes, got: {config_error}"
     );
 
     // Last known good data remains available after failed semantic rebuild.
