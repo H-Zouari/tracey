@@ -7,7 +7,8 @@ use crate::RuleId;
 use crate::parse_rule_id;
 use crate::positions::ByteSpan;
 #[cfg(not(feature = "reverse"))]
-use crate::positions::{ByteOffset, Comment, LineNumber, LineStarts, RefLocation};
+use crate::positions::{LineNumber, RefLocation};
+use crate::positions::{ByteOffset, Comment, LineStarts};
 use crate::sources::{ExtractionResult, ProjectPath, Sources};
 use eyre::Result;
 use facet::Facet;
@@ -374,15 +375,14 @@ fn check_ignore_directives(text: &str, line: LineNumber, state: &mut IgnoreState
     true
 }
 
-/// Find the byte position where a YAML line comment starts.
+/// Find the byte position where a `#` line comment starts.
 ///
 /// Per the YAML spec a `#` opens a comment only when it is at the start of the
 /// line (possibly after leading whitespace) or is immediately preceded by at
 /// least one whitespace character, AND is not inside a single- or double-quoted
 /// scalar.  A bare `#` embedded in a plain scalar — e.g. `url: http://x/#frag`
 /// — is NOT a comment.
-#[cfg(not(feature = "reverse"))]
-fn find_yaml_comment_start(line: &str) -> Option<usize> {
+fn find_hash_comment_start(line: &str) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
     let mut prev: Option<char> = None;
@@ -404,14 +404,13 @@ fn find_yaml_comment_start(line: &str) -> Option<usize> {
     None
 }
 
-/// The `#` comments of the YAML `text`, which starts at byte `offset` of the file.
-#[cfg(not(feature = "reverse"))]
-fn yaml_hash_comments(text: &str, offset: usize, line_starts: &LineStarts) -> Vec<Comment> {
+/// The `#` comments of `text`, which starts at byte `offset` of the file.
+pub(crate) fn hash_comments(text: &str, offset: usize, line_starts: &LineStarts) -> Vec<Comment> {
     let mut comments = Vec::new();
     let mut line_start = offset;
     for line in text.split_inclusive('\n') {
         let line_text = line.trim_end_matches(['\n', '\r']);
-        if let Some(comment_pos) = find_yaml_comment_start(line_text) {
+        if let Some(comment_pos) = find_hash_comment_start(line_text) {
             let start = line_start + comment_pos;
             comments.push(Comment {
                 bytes: start..line_start + line_text.len(),
@@ -439,24 +438,25 @@ fn extract_from_content_text_based(
 
     let mut ignore_state = IgnoreState::default();
 
-    let is_yaml = path
+    let is_hash_file = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e, "yml" | "yaml"));
+        .is_some_and(|e| matches!(e, "yml" | "yaml"))
+        || crate::languages::is_hash_comment_file(path);
 
     let listed_comments = match crate::helm::HelmTemplate::parse(in_project, content) {
         Some(template) => {
             let mut comments = template.comments;
             for yaml in &template.yaml {
                 let text = &content[yaml.start_byte..yaml.end_byte];
-                comments.extend(yaml_hash_comments(text, yaml.start_byte, &line_starts));
+                comments.extend(hash_comments(text, yaml.start_byte, &line_starts));
             }
             comments.sort_by_key(|comment| comment.bytes.start);
             Some(comments)
         }
-        // YAML uses # as its only comment syntax; skip // and /* */ scanning
+        // These files use # as their only comment syntax; skip // and /* */ scanning
         // entirely to avoid false positives (e.g. URLs containing //).
-        None if is_yaml => Some(yaml_hash_comments(content, 0, &line_starts)),
+        None if is_hash_file => Some(hash_comments(content, 0, &line_starts)),
         None => None,
     };
     if let Some(comments) = listed_comments {
@@ -1275,6 +1275,47 @@ pub fn reconnect() {}
         let reqs = Reqs::extract_from_content(Path::new("config.yaml"), content);
         assert_eq!(reqs.len(), 1, "only the # comment should be extracted");
         assert_eq!(reqs.references[0].req_id, "yaml.endpoint");
+    }
+
+    // r[verify ref.parser.hash-files]
+    #[test]
+    fn test_hash_files_read_hash_comments_by_name_and_extension() {
+        let content = "FROM scratch\n# r[impl delivery.deploy.non-root+1]\nUSER 65532\n";
+        for name in [
+            "Dockerfile",
+            "Containerfile",
+            "Dockerfile.prod",
+            "Containerfile.dev",
+            "app.dockerfile",
+            "app.containerfile",
+            "sub/Dockerfile",
+        ] {
+            let reqs = Reqs::extract_from_content(Path::new(name), content);
+            assert_eq!(
+                named(&reqs),
+                [(RefVerb::Impl, "delivery.deploy.non-root", 1)],
+                "{name}"
+            );
+        }
+        let nginx = "add_header X-Frame-Options DENY; # r[impl delivery.headers+1]\n";
+        let reqs = Reqs::extract_from_content(Path::new("security-headers.conf"), nginx);
+        assert_eq!(named(&reqs), [(RefVerb::Impl, "delivery.headers", 1)]);
+    }
+
+    // r[verify ref.parser.hash-files]
+    #[test]
+    fn test_hash_files_ignore_slash_comments_and_other_names() {
+        let slashes = "// r[impl a.slashes+1]\n/* r[impl a.block+1] */\n";
+        for name in ["Dockerfile", "x.conf", "Dockerfile.dev"] {
+            let reqs = Reqs::extract_from_content(Path::new(name), slashes);
+            assert_eq!(reqs.len(), 0, "{name}");
+        }
+        for name in ["Dockerfiles", "MyDockerfile", "notes.xyz", "Dockerfile_prod"] {
+            assert!(!crate::is_supported_file(Path::new(name)), "{name}");
+        }
+        for name in ["Dockerfile", "Containerfile.dev", "x.conf", "a.rs"] {
+            assert!(crate::is_supported_file(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

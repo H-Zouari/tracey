@@ -21,7 +21,7 @@ pub mod code_units;
 mod injections;
 
 pub use coverage::CoverageReport;
-pub use languages::{arborium_for_ext, devicon_for_ext};
+pub use languages::{CONTAINER_FILE_NAMES, arborium_for_ext, devicon_for_ext};
 pub use lexer::{ParseWarning, RefVerb, ReqReference, Reqs, SourceSpan, WarningKind};
 pub use rule_id::{
     RuleId, RuleIdMatch, classify_reference_for_rule, classify_reference_for_rule_str,
@@ -29,7 +29,7 @@ pub use rule_id::{
 };
 pub use sources::{
     ExtractionResult, MemorySources, PathSources, ProjectPath, SUPPORTED_EXTENSIONS, Sources,
-    is_supported_extension,
+    is_supported_extension, is_supported_file,
 };
 pub use spec::{
     BadgeFn, ErasedConfig, NoConfig, NormativeFields, NormativeItem, REQ_ANCHOR_PREFIX,

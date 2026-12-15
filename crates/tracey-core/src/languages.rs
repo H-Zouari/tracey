@@ -12,7 +12,6 @@
 
 #[cfg(feature = "reverse")]
 use crate::code_units::{self, CodeUnits};
-#[cfg(feature = "reverse")]
 use std::path::Path;
 
 /// A language with full tree-sitter support (grammar + structural extraction).
@@ -91,13 +90,18 @@ macro_rules! define_languages {
         )*
         @lexer_only [$($lex:literal),* $(,)?]
         @helm_only [$($helm_only:literal),* $(,)?]
+        @hash_only [$($hash_only:literal),* $(,)?]
     ) => {
         /// File extensions that tracey knows how to scan for requirement references.
         pub const SUPPORTED_EXTENSIONS: &[&str] = &[
             $( $($ext,)+ )*
             $( $lex, )*
             $( $helm_only, )*
+            $( $hash_only, )*
         ];
+
+        /// Extensions of files whose only comment syntax is `#` to the end of a line.
+        pub const HASH_COMMENT_EXTENSIONS: &[&str] = &[$( $hash_only, )*];
 
         /// Per-row UI metadata (always compiled).
         static LANG_META: &[LangMeta] = &[
@@ -164,6 +168,30 @@ define_languages! {
     // full row above once a grammar + extractor exist.
     @lexer_only ["m", "mm", "kt", "kts", "scala", "groovy", "cs", "zig"]
     @helm_only ["tpl"]
+    @hash_only ["conf", "dockerfile", "containerfile"]
+}
+
+/// Container build files are told by name: `Dockerfile` and `Dockerfile.prod` have no usable extension.
+pub const CONTAINER_FILE_NAMES: &[&str] = &["Dockerfile", "Containerfile"];
+
+// r[impl ref.parser.hash-files]
+pub fn is_hash_comment_file(path: &Path) -> bool {
+    let by_extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| HASH_COMMENT_EXTENSIONS.contains(&ext));
+    let by_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            CONTAINER_FILE_NAMES.iter().any(|container| {
+                name == *container
+                    || name
+                        .strip_prefix(container)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        });
+    by_extension || by_name
 }
 
 #[cfg(test)]

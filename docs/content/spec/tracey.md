@@ -279,6 +279,9 @@ Tracey MUST use tree-sitter for parsing source code to extract comments. This en
 >
 > A Helm template is a `.tpl` file, or a `.yml` or `.yaml` file with a folder named `templates` between the project root and the file. A Go template parser reads its template comments `{{/* ... */}}` and `{{- /* ... */ -}}`. In a `.yml` or `.yaml` Helm template, the YAML parser reads the text between template actions, and its `#` comments are read at their lines. A `.tpl` file is read for template comments only. Any other `.yml` or `.yaml` file is plain YAML: only its `#` comments are read. When the YAML parser rejects a plain YAML file, none of its comments are read, and `tracey query validate` lists a warning, not an error, that names the file.
 
+r[ref.parser.hash-files]
+Tracey MUST read requirement references in the `#` line comments of container build files and nginx configuration files, and of no other comment syntax in them. A container build file is a file named `Dockerfile` or `Containerfile`, a file whose name starts with `Dockerfile.` or `Containerfile.`, or a file with the extension `.dockerfile` or `.containerfile`. An nginx configuration file has the extension `.conf`. A `#` opens a comment at the start of a line, or after whitespace, outside single and double quotes.
+
 > r[ref.parser.unified]
 > The same tree-sitter based extraction MUST be used for both forward traceability (finding which requirements are implemented) and reverse traceability (finding which code units have requirement annotations).
 
@@ -524,6 +527,9 @@ Files matched by `test_include` patterns MUST only contain `verify` annotations.
 
 r[config.impl.test_include.extraction]
 Annotations from files matched by `test_include` patterns MUST be extracted and included in coverage analysis. Specifically, `verify` annotations from test files MUST count toward the verification percentage for the implementation.
+
+r[config.impl.include.unreadable-type-warning]
+When a file matched by an `include` or `test_include` pattern has a type Tracey cannot read requirement references in, Tracey MUST print one warning line to standard error that names the file and says that Tracey cannot read marks in files of that type. The warning is not shown when quiet, and it adds no validation error and changes no JSON output.
 
 Example configuration separating implementation and test files:
 

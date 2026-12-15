@@ -52,12 +52,18 @@ pub struct ExtractionResult {
     pub warnings: Vec<String>,
 }
 
+use crate::languages::is_hash_comment_file;
 pub use crate::languages::SUPPORTED_EXTENSIONS;
 
 /// Check if a file extension is supported for scanning
 pub fn is_supported_extension(ext: &OsStr) -> bool {
     ext.to_str()
         .is_some_and(|e| SUPPORTED_EXTENSIONS.contains(&e))
+}
+
+/// Check if the tracer can read requirement marks in the file at `path`
+pub fn is_supported_file(path: &Path) -> bool {
+    path.extension().is_some_and(is_supported_extension) || is_hash_comment_file(path)
 }
 
 /// Trait for providing source files to extract requirements from
@@ -233,10 +239,7 @@ impl Sources for WalkSources {
                     let path = entry.path();
 
                     // Only supported file extensions
-                    if path
-                        .extension()
-                        .is_none_or(|ext| !is_supported_extension(ext))
-                    {
+                    if !is_supported_file(path) {
                         return ignore::WalkState::Continue;
                     }
 

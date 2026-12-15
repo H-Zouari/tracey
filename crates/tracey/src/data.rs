@@ -19,7 +19,7 @@ use tracey_core::{
     ParseWarning, RefVerb, ReqDefinition, ReqReference, Reqs, RuleId, RuleIdMatch,
     classify_reference_for_rule, parse_rule_id,
 };
-use tracey_core::{ProjectPath, SUPPORTED_EXTENSIONS, is_supported_extension};
+use tracey_core::{CONTAINER_FILE_NAMES, ProjectPath, SUPPORTED_EXTENSIONS, is_supported_file};
 use tracey_core::{
     SlugAllocator, SpecFormat, is_spec_extension, parse_spec_with_flow_steps, parse_weight,
     req_anchor_id,
@@ -501,6 +501,21 @@ fn compute_relative_path(from: &Path, to: &Path) -> String {
     }
 
     result.display().to_string()
+}
+
+fn supported_file_types() -> String {
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .chain(CONTAINER_FILE_NAMES.iter().map(|name| name.to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn relative_to_root(abs_root: &Path, path: &Path) -> String {
+    path.strip_prefix(abs_root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| compute_relative_path(abs_root, path))
 }
 
 /// File content overlay - maps absolute paths to content
@@ -1022,11 +1037,7 @@ fn full_walk_for_roots(
             if include_spec_only && path.extension().is_none_or(|ext| !is_spec_extension(ext)) {
                 continue;
             }
-            if include_supported_ext_only
-                && path
-                    .extension()
-                    .is_none_or(|ext| !is_supported_extension(ext))
-            {
+            if include_supported_ext_only && !is_supported_file(path) {
                 continue;
             }
             if !path_matches_root_pattern(path, root_pattern) {
@@ -1063,7 +1074,7 @@ fn update_cached_scan_paths(
         let ext_ok = if include_spec_only {
             changed.extension().is_some_and(is_spec_extension)
         } else if include_supported_ext_only {
-            changed.extension().is_some_and(is_supported_extension)
+            is_supported_file(changed)
         } else {
             true
         };
@@ -1379,7 +1390,7 @@ async fn scan_impl_files(
     BTreeMap<PathBuf, Reqs>,
     bool,
 ) {
-    let (mut files, warnings, did_full_walk) =
+    let (mut files, mut warnings, did_full_walk) =
         get_cached_impl_scan_paths(project_root, include, exclude, changed_files, cache, memo);
     let impl_roots = if overlay.is_empty() {
         Vec::new()
@@ -1406,24 +1417,31 @@ async fn scan_impl_files(
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
     for path in files {
-        let found = match path.extension() {
-            Some(ext) if is_supported_extension(ext) => {
-                let (canonical, in_project) = if overlay_added.contains(&path) {
-                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                    let in_project = ProjectPath::of(&abs_root, &canonical);
-                    (canonical, in_project)
-                } else {
-                    (path.clone(), ProjectPath::of(project_root, &path))
-                };
-                lookup_source_file(&path, canonical, in_project, overlay, cache, stats)
-                    .await
-                    .map_err(|err| format!("failed to read/parse file: {err}"))
-            }
-            Some(ext) => Err(format!(
-                "unsupported file extension '.{}'",
-                ext.to_string_lossy()
-            )),
-            None => Err("file has no extension".to_string()),
+        let found = if is_supported_file(&path) {
+            let (canonical, in_project) = if overlay_added.contains(&path) {
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let in_project = ProjectPath::of(&abs_root, &canonical);
+                (canonical, in_project)
+            } else {
+                (path.clone(), ProjectPath::of(project_root, &path))
+            };
+            lookup_source_file(&path, canonical, in_project, overlay, cache, stats)
+                .await
+                .map_err(|err| format!("failed to read/parse file: {err}"))
+        } else {
+            let (reason, file_type) = match path.extension() {
+                Some(ext) => (
+                    format!("unsupported file extension '.{}'", ext.to_string_lossy()),
+                    format!("extension '.{}'", ext.to_string_lossy()),
+                ),
+                None => ("file has no extension".to_string(), "no extension".to_string()),
+            };
+            // r[impl config.impl.include.unreadable-type-warning]
+            warnings.push(format!(
+                "Warning: '{}' matches an include or test_include pattern, but the tracer cannot read marks in files of that type ({file_type})",
+                relative_to_root(&abs_root, &path)
+            ));
+            Err(reason)
         };
         looked_up.push((path, found));
     }
@@ -2137,11 +2155,7 @@ fn compute_validation_by_impl(
                 .strip_prefix(abs_root)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| compute_relative_path(abs_root, config_path));
-            let supported_file_types = SUPPORTED_EXTENSIONS
-                .iter()
-                .map(|ext| format!(".{ext}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let supported_file_types = supported_file_types();
 
             for (path, reason) in parse_failures {
                 let rel_path = path
@@ -2274,11 +2288,7 @@ fn compute_workspace_diagnostics(
             .strip_prefix(abs_root)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| compute_relative_path(abs_root, config_path));
-        let supported_file_types = SUPPORTED_EXTENSIONS
-            .iter()
-            .map(|ext| format!(".{ext}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let supported_file_types = supported_file_types();
 
         let diagnostics = include_parse_failures
             .iter()
@@ -3686,6 +3696,53 @@ mod glob_tests {
                 base: PathBuf::from("crates"),
             })
         );
+    }
+
+    // r[verify config.impl.include.unreadable-type-warning]
+    // r[verify ref.parser.hash-files]
+    #[tokio::test]
+    async fn scan_reads_hash_files_and_warns_of_unreadable_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("deploy")).unwrap();
+        let mark = "# r[impl delivery.deploy.non-root+1]\n";
+        for name in ["Dockerfile", "Containerfile.dev", "security-headers.conf"] {
+            std::fs::write(root.join("deploy").join(name), mark).unwrap();
+        }
+        std::fs::write(root.join("deploy/notes.xyz"), mark).unwrap();
+        std::fs::write(root.join("deploy/LICENSE"), "text\n").unwrap();
+
+        let (refs, _, failures, warnings, ..) = scan_impl_files(
+            root,
+            &["deploy/*".to_string()],
+            &[],
+            &FileOverlay::new(),
+            &mut BuildCache::default(),
+            &[],
+            &mut CacheStats::default(),
+            &mut WalkMemo::default(),
+        )
+        .await;
+
+        let mut read: Vec<_> = refs
+            .iter()
+            .map(|r| r.file.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        read.sort();
+        assert_eq!(
+            read,
+            ["Containerfile.dev", "Dockerfile", "security-headers.conf"]
+        );
+        let mut warnings = warnings;
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            [
+                "Warning: 'deploy/LICENSE' matches an include or test_include pattern, but the tracer cannot read marks in files of that type (no extension)",
+                "Warning: 'deploy/notes.xyz' matches an include or test_include pattern, but the tracer cannot read marks in files of that type (extension '.xyz')",
+            ]
+        );
+        assert_eq!(failures.len(), 2, "{failures:?}");
     }
 
     #[test]

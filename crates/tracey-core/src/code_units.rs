@@ -16,9 +16,11 @@
 
 use crate::helm::HelmTemplate;
 use crate::injections::parse_injections;
-use crate::languages::Lang;
-use crate::lexer::{BracketId, WarningKind, bracket_word, further_req_ids, is_valid_req_char};
-use crate::positions::{ByteOffset, Comment, LineNumber, RefLocation};
+use crate::languages::{Lang, is_hash_comment_file};
+use crate::lexer::{
+    BracketId, WarningKind, bracket_word, further_req_ids, hash_comments, is_valid_req_char,
+};
+use crate::positions::{ByteOffset, Comment, LineNumber, LineStarts, RefLocation};
 use crate::sources::ProjectPath;
 use crate::{RuleId, parse_rule_id};
 use arborium::tree_sitter::{Language, Node, Parser, Range, Tree};
@@ -278,6 +280,12 @@ pub fn extract_file(
     in_project: &ProjectPath,
     source: &str,
 ) -> (CodeUnits, ExtractedRefs) {
+    if is_hash_comment_file(path) {
+        return (
+            CodeUnits::new(),
+            refs_of_comments(source, hash_file_comments(source)),
+        );
+    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let template = HelmTemplate::parse(in_project, source);
     let mut units = CodeUnits::new();
@@ -1620,6 +1628,9 @@ pub fn extract_refs_with_warnings(path: &Path, source: &str) -> ExtractedRefs {
 }
 
 pub(crate) fn refs_of_file(path: &ProjectPath, source: &str) -> ExtractedRefs {
+    if is_hash_comment_file(path.as_path()) {
+        return refs_of_comments(source, hash_file_comments(source));
+    }
     let ext = path
         .as_path()
         .extension()
@@ -1648,6 +1659,10 @@ pub(crate) fn refs_of_file(path: &ProjectPath, source: &str) -> ExtractedRefs {
     }
     comments.extend(template.into_iter().flat_map(|template| template.comments));
     refs_of_comments(source, comments)
+}
+
+fn hash_file_comments(source: &str) -> Vec<Comment> {
+    hash_comments(source, 0, &LineStarts::from_content(source))
 }
 
 fn refs_of_comments(source: &str, mut comments: Vec<Comment>) -> ExtractedRefs {
